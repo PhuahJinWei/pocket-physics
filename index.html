@@ -1,70 +1,135 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<meta name="theme-color" content="#050403">
-<meta name="description" content="Tilt-driven sand: thousands of simulated grains that pour, pile and splash as you tip your phone.">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Silt — tilt sand</title>
-<link rel="stylesheet" href="styles/app.css">
-</head>
-<body>
-<canvas id="stage"></canvas>
+  <head>
+    <meta charset="utf-8" />
+    <title>Pocket Tank</title>
+    <!-- viewport-fit=cover lets the container run under the notch and home indicator. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="theme-color" content="#0b0d10" />
+    <style>
+      html, body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #d9dde2; /* the colour of the tub, so loading is not a black screen */
+        color: #e8eef5;
+        font: 14px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+        touch-action: none;
+        overscroll-behavior: none;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+      }
 
-<div id="ui">
-  <div id="vignette"></div>
-  <div id="rim"></div>
-  <div id="material-picker">
-    <button id="material" type="button" aria-haspopup="listbox" aria-expanded="false"
-            aria-label="Material">Sand</button>
-    <div id="material-menu" role="listbox" aria-label="Choose material" hidden></div>
-  </div>
-  <div id="stats"></div>
+      /* Centred, and counter-rotated by main.ts if iOS rotates the page. */
+      #view {
+        position: fixed;
+        left: 50%;
+        top: 50%;
+        display: block;
+        transform: translate(-50%, -50%);
+      }
 
-  <!-- The actions have no permanent home: the box should read as an empty
-       container with two small controls on its rim. Collapsed by default, and
-       each row carries its key, so opening it once teaches the shortcuts and
-       you never need to open it again. The dev-only tuning keys ([ ] for count,
-       , . for grain size) stay keyboard-only on purpose. -->
-  <div id="menu-panel">
-    <button id="menu" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Menu">
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M3 7h18M3 12h18M3 17h18"/>
-        <path d="M9 4.5v5M14.5 9.5v5M11 14.5v5"/>
-      </svg>
-    </button>
-    <div id="menu-list" role="menu" aria-label="Actions" hidden>
-      <button class="menu-item" type="button" role="menuitem" data-act="splash">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4c3.4 4.4 5 6.8 5 8.9a5 5 0 0 1-10 0C7 10.8 8.6 8.4 12 4z"/><path d="M4.5 14.5 3 13M19.5 14.5 21 13M12 21v-1.5"/></svg>
-        <span>Splash</span><kbd>space</kbd>
-      </button>
-      <button class="menu-item" type="button" role="menuitem" data-act="flip">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4v16M8 20l-3-3M8 20l3-3M16 20V4M16 4l-3 3M16 4l3 3"/></svg>
-        <span>Flip gravity</span><kbd>F</kbd>
-      </button>
-      <button class="menu-item" type="button" role="menuitem" data-act="reset">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12a7 7 0 1 1-2.4-5.3"/><path d="M19.5 4v4h-4"/></svg>
-        <span>Reset</span><kbd>R</kbd>
-      </button>
-      <button class="menu-item" type="button" role="menuitem" data-act="stats" aria-pressed="false">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V11M12 19V5M19 19v-5"/></svg>
-        <span>Readout</span><kbd>`</kbd>
-      </button>
+      .hud {
+        position: fixed;
+        left: calc(8px + env(safe-area-inset-left));
+        top: calc(8px + env(safe-area-inset-top));
+        margin: 0;
+        padding: 6px 8px;
+        max-width: calc(100vw - 32px);
+        border-radius: 6px;
+        background: rgba(0, 0, 0, 0.55);
+        font: 11px/1.35 ui-monospace, Menlo, Consolas, monospace;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        pointer-events: none;
+      }
+      .hud-error {
+        top: auto;
+        bottom: calc(8px + env(safe-area-inset-bottom));
+        background: rgba(120, 10, 10, 0.85);
+        color: #ffe3e3;
+      }
+
+      .joystick {
+        position: fixed;
+        right: calc(20px + env(safe-area-inset-right));
+        bottom: calc(20px + env(safe-area-inset-bottom));
+        width: clamp(72px, 22vmin, 120px);
+        height: clamp(72px, 22vmin, 120px);
+        border-radius: 50%;
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        background: rgba(0, 0, 0, 0.3);
+        cursor: grab;
+        /* Out of the way until it is wanted. */
+        opacity: 0.45;
+        transition: opacity 0.25s;
+      }
+      .joystick:hover, .joystick:active { opacity: 1; }
+      .joystick-knob {
+        position: absolute;
+        width: 34%;
+        height: 34%;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.85);
+        transform: translate(-50%, -50%);
+        pointer-events: none;
+      }
+      .hint {
+        position: fixed;
+        right: calc(20px + env(safe-area-inset-right));
+        bottom: calc(28px + clamp(72px, 22vmin, 120px) + env(safe-area-inset-bottom));
+        width: clamp(72px, 22vmin, 120px);
+        margin: 0;
+        font-size: 11px;
+        text-align: center;
+        opacity: 0.6;
+        pointer-events: none;
+        transition: opacity 0.6s;
+      }
+      .hint.gone { opacity: 0; }
+
+      .overlay {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        padding: 24px;
+        text-align: center;
+        background: rgba(11, 13, 16, 0.86);
+      }
+      .overlay[hidden] { display: none; }
+      .overlay button {
+        padding: 14px 28px;
+        border: 0;
+        border-radius: 999px;
+        background: #e8eef5;
+        color: #0b0d10;
+        font: inherit;
+        font-weight: 600;
+      }
+      .overlay p { margin: 0; max-width: 34ch; opacity: 0.8; }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <p class="hint" id="hint">Drag to tilt · arrows / WASD · Q E to turn · R reset</p>
+
+    <div class="overlay" id="start" hidden>
+      <button id="start-button" type="button">Tap to start</button>
+      <p>Uses the motion sensors so the water follows how you hold the phone.</p>
     </div>
-  </div>
 
-  <div id="gate">
-    <button id="gate-button" type="button">Enable tilt</button>
-    <p id="gate-note"></p>
-  </div>
+    <div class="overlay" id="fatal" hidden>
+      <p id="fatal-text"></p>
+    </div>
 
-  <div id="stick" aria-hidden="true"><div id="knob"></div></div>
-  <div id="fatal"></div>
-</div>
-
-<script type="module" src="src/main.js"></script>
-</body>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
 </html>

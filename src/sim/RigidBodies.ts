@@ -1,0 +1,549 @@
+// Solid bodies that float in, sink into and get pushed around by the material.
+//
+// A body is a cloud of particles filling its shape. On the GPU those particles are simulated
+// exactly like water, on the same grid, so water pushes the body and the body pushes water
+// with no special cases: buoyancy, drag, splashes and being shoved by a finger all fall out
+// of the one solver. Left alone the cloud would flow apart like a liquid, so once per frame
+// this class reads the particles back, finds the rigid position, rotation and motion that
+// best matches where they have gone, and writes them back snapped into shape.
+//
+// Bodies float because gravity pulls their particles less than it pulls water (gravityScale).
+
+import * as THREE from 'three/webgpu';
+import { BODY_AFLOAT, FLOATS_PER_PARTICLE, PACKING_OFFSET, STEP_SECONDS, WALL, type FluidSolver } from './FluidSolver';
+
+export interface BodyShape {
+  /** Points filling the body, relative to its centre of mass, in cells (x, y, z per point). */
+  points: Float32Array;
+  /** Gravity pull on each point relative to water. Under 1 floats; uneven values set which side rides low. */
+  gravityScales: Float32Array;
+}
+
+export interface BodyPlacement {
+  position: THREE.Vector3;
+  quaternion: THREE.Quaternion;
+}
+
+export interface Body {
+  readonly position: THREE.Vector3;
+  readonly quaternion: THREE.Quaternion;
+  readonly velocity: THREE.Vector3;
+  readonly angularVelocity: THREE.Vector3;
+  /** Radius of a ball with the body's volume, in cells: how close another body (or a finger) may come. */
+  readonly radius: number;
+}
+
+interface BodyState extends Body {
+  first: number; // index of its first particle
+  count: number;
+  rest: Float32Array;
+  /** Inverse of the inertia tensor in the body's own frame (unit particle masses). */
+  inertiaInverse: THREE.Matrix3;
+  /** Average pull of gravity on the body's points, relative to water (its weight per point). */
+  weightScale: number;
+}
+
+/** Keep particles this far inside the walls, so a body never rests with particles pinned on them. */
+const WALL_MARGIN = 0.35;
+
+/** A point this close to a wall (cells) is touching it. */
+const WALL_TOUCH = 0.9;
+/** A point with at least this much sand around it (share of resting density) is resting in sand. */
+const SAND_TOUCH = 0.35;
+/** Friction of a body against a bare wall, and against sand, as a fraction of the weight pressing on it. */
+const WALL_FRICTION = 0.45;
+const SAND_FRICTION = 0.6;
+/**
+ * How much of a body has to be under water for the water to carry all of its weight. With less
+ * than this the body is grounded, and presses on what it touches with the rest of its weight.
+ */
+const FLOATING_SHARE = 0.4;
+/** How quickly water slows a fully submerged body's drift and spin (per second). */
+const WATER_DRAG = 0.8;
+const WATER_SPIN_DRAG = 2.5;
+/**
+ * How quickly a grounded body loses speed on top of plain friction (per second): the give of
+ * sand under it and of its own soft shape. It is what stops a pushed figure dead when the
+ * finger lets go, instead of coasting on.
+ */
+const GROUND_DRAG = 2;
+/**
+ * A floating figure slowly turns its face to the glass, like a bath toy with a keel (radians
+ * per second squared at a right angle). Otherwise they mostly float showing their blank backs.
+ */
+const FACE_FORWARD = 2.2;
+/** Passes over the contact points when working out friction. */
+const FRICTION_PASSES = 4;
+
+/** Body points per cell of volume (the same as the water's resting density). */
+const POINTS_PER_CELL = 1.5;
+/** The figures are squat, not round: wider than a ball of the same volume by about this much. */
+const BODY_GIRTH = 1.22;
+/** How quickly a finger moving against a body brings it up to the finger's own speed (per second). */
+const FINGER_PUSH = 40;
+/** How quickly a fingertip resting on a body stops it sliding out from under the finger (per second). */
+const FINGER_GRIP = 60;
+/** How quickly a gripped body is drawn back under the middle of the fingertip (per second). */
+const FINGER_RECENTRE = 8;
+/** How springy a knock between two bodies is: 0 = they stop dead against each other, 1 = full bounce. */
+const BODY_BOUNCE = 0.2;
+
+const O_POSITION = 0;
+/** Written by the solver for body points: how much sand, and how much water, surrounds the point (0 to 1). */
+const O_SAND = 7;
+const O_WATER = 21;
+const O_GRAVITY = 3;
+const O_VELOCITY = 4;
+const O_C = 8;
+
+export class RigidBodies {
+  /** Initial particle data, in the layout the solver expects. Pass to FluidSolver's `bodyParticles`. */
+  readonly particleData: Float32Array;
+  readonly bodies: readonly Body[];
+
+  private readonly states: BodyState[] = [];
+  private readonly lower = new THREE.Vector3();
+  private readonly upper = new THREE.Vector3();
+
+  private solver: FluidSolver | null = null;
+  private readback: THREE.ReadbackBuffer | null = null;
+  private pending = false;
+  private fresh: Float32Array | null = null;
+  private freshStep = 0;
+  private fittedStep = 0;
+  /** Contact points found this frame: offset from the centre (3), surface normal (3), share of the load, friction. */
+  private contacts = new Float32Array(8 * 256);
+  private readonly dv = new THREE.Vector3();
+  private readonly dL = new THREE.Vector3();
+  private readonly down = new THREE.Vector3();
+
+  // Scratch objects, reused every frame.
+  private readonly rotation = new THREE.Matrix3();
+  private readonly spin = new THREE.Quaternion();
+  private readonly axis = new THREE.Vector3();
+  private readonly momentum = new THREE.Vector3();
+  private readonly point = new THREE.Vector3();
+
+  constructor(shapes: readonly BodyShape[], placements: readonly BodyPlacement[], grid: THREE.Vector3) {
+    this.lower.setScalar(WALL + WALL_MARGIN);
+    this.upper.copy(grid).subScalar(WALL + WALL_MARGIN);
+
+    const total = shapes.reduce((sum, shape) => sum + shape.points.length / 3, 0);
+    this.particleData = new Float32Array(total * FLOATS_PER_PARTICLE);
+
+    let first = 0;
+    shapes.forEach((shape, index) => {
+      const count = shape.points.length / 3;
+
+      // Inertia tensor about the centre of mass: sum of (|r|^2 I - r r^T).
+      const e = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+      for (let i = 0; i < count; i++) {
+        const x = shape.points[i * 3], y = shape.points[i * 3 + 1], z = shape.points[i * 3 + 2];
+        const rr = x * x + y * y + z * z;
+        e[0] += rr - x * x; e[1] -= x * y; e[2] -= x * z;
+        e[3] -= y * x; e[4] += rr - y * y; e[5] -= y * z;
+        e[6] -= z * x; e[7] -= z * y; e[8] += rr - z * z;
+      }
+      const inertiaInverse = new THREE.Matrix3().set(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]).invert();
+
+      const state: BodyState = {
+        first,
+        count,
+        rest: shape.points,
+        inertiaInverse,
+        weightScale: shape.gravityScales.reduce((sum, value) => sum + value, 0) / Math.max(1, count),
+        radius: Math.cbrt((3 * count) / (4 * Math.PI * POINTS_PER_CELL)) * BODY_GIRTH,
+        position: placements[index].position.clone(),
+        quaternion: placements[index].quaternion.clone(),
+        velocity: new THREE.Vector3(),
+        angularVelocity: new THREE.Vector3(),
+      };
+      this.states.push(state);
+
+      for (let i = 0; i < count; i++) {
+        this.particleData[(first + i) * FLOATS_PER_PARTICLE + O_GRAVITY] = shape.gravityScales[i];
+        this.particleData[(first + i) * FLOATS_PER_PARTICLE + PACKING_OFFSET] = 1;
+      }
+      this.writeBody(state, this.particleData);
+      first += count;
+    });
+
+    this.bodies = this.states;
+  }
+
+  attach(solver: FluidSolver): void {
+    this.solver = solver;
+    this.readback = new THREE.ReadbackBuffer(this.particleData.byteLength);
+  }
+
+  /** Call before the solver steps: snaps the bodies back into shape using the latest readback. */
+  beforeStep(): void {
+    const solver = this.solver;
+    if (!solver?.bodyBuffer || !this.fresh) return;
+
+    const attribute = solver.bodyBuffer.value as THREE.BufferAttribute;
+    const target = attribute.array as Float32Array;
+    // Normally the readback is of the state the GPU is still in. If it took longer to arrive,
+    // the GPU has moved on by this much, and the fitted pose is carried forward to match.
+    const elapsed = (solver.stepCount - this.freshStep) * STEP_SECONDS;
+    // Time the readback covers: what has passed since the one before it.
+    const covered = Math.min(0.05, Math.max(STEP_SECONDS, (this.freshStep - this.fittedStep) * STEP_SECONDS));
+    this.fittedStep = this.freshStep;
+
+    for (const state of this.states) {
+      this.fit(state, this.fresh);
+      this.touch(state, this.fresh, covered, solver.gravity.value as THREE.Vector3);
+    }
+    this.keepApart();
+    this.followFingers(solver, covered);
+    for (const state of this.states) {
+      this.advance(state, elapsed);
+      this.keepInside(state);
+      this.writeBody(state, target);
+    }
+
+    attribute.needsUpdate = true;
+    this.fresh = null;
+  }
+
+  /** Call after the solver steps: asks the GPU for where the body particles ended up. */
+  afterStep(renderer: THREE.WebGPURenderer): void {
+    const solver = this.solver;
+    if (!solver?.bodyBuffer || !this.readback || this.pending) return;
+
+    this.pending = true;
+    const step = solver.stepCount;
+    const readback = this.readback;
+
+    renderer.getArrayBufferAsync(solver.bodyBuffer.value, readback).then(
+      () => {
+        if (readback.buffer) {
+          this.fresh = new Float32Array(readback.buffer as ArrayBuffer).slice();
+          this.freshStep = step;
+        }
+        readback.release();
+        this.pending = false;
+      },
+      () => {
+        this.pending = false;
+      },
+    );
+  }
+
+  /** Find the rigid pose and motion that best match where this body's particles are now. */
+  private fit(state: BodyState, data: Float32Array): void {
+    const { first, count, rest } = state;
+
+    // Centre of mass and mean velocity.
+    let cx = 0, cy = 0, cz = 0, vx = 0, vy = 0, vz = 0;
+    for (let i = 0; i < count; i++) {
+      const o = (first + i) * FLOATS_PER_PARTICLE;
+      cx += data[o + O_POSITION]; cy += data[o + O_POSITION + 1]; cz += data[o + O_POSITION + 2];
+      vx += data[o + O_VELOCITY]; vy += data[o + O_VELOCITY + 1]; vz += data[o + O_VELOCITY + 2];
+    }
+    cx /= count; cy /= count; cz /= count; vx /= count; vy /= count; vz /= count;
+    if (!Number.isFinite(cx + cy + cz + vx + vy + vz)) return; // keep the last good pose
+
+    // A = sum of (current offset)(rest offset)^T, stored by columns a0, a1, a2.
+    let a00 = 0, a01 = 0, a02 = 0, a10 = 0, a11 = 0, a12 = 0, a20 = 0, a21 = 0, a22 = 0;
+    for (let i = 0; i < count; i++) {
+      const o = (first + i) * FLOATS_PER_PARTICLE;
+      const dx = data[o + O_POSITION] - cx, dy = data[o + O_POSITION + 1] - cy, dz = data[o + O_POSITION + 2] - cz;
+      const rx = rest[i * 3], ry = rest[i * 3 + 1], rz = rest[i * 3 + 2];
+      a00 += dx * rx; a10 += dy * rx; a20 += dz * rx;
+      a01 += dx * ry; a11 += dy * ry; a21 += dz * ry;
+      a02 += dx * rz; a12 += dy * rz; a22 += dz * rz;
+    }
+
+    // Rotation closest to A (Mueller et al. 2016), starting from the previous rotation.
+    const q = state.quaternion;
+    const R = this.rotation;
+    for (let iteration = 0; iteration < 10; iteration++) {
+      R.setFromMatrix4(SCRATCH_M4.makeRotationFromQuaternion(q));
+      const m = R.elements; // column-major: r0 = (m0, m1, m2), r1 = (m3, m4, m5), r2 = (m6, m7, m8)
+      const ox = (m[1] * a20 - m[2] * a10) + (m[4] * a21 - m[5] * a11) + (m[7] * a22 - m[8] * a12);
+      const oy = (m[2] * a00 - m[0] * a20) + (m[5] * a01 - m[3] * a21) + (m[8] * a02 - m[6] * a22);
+      const oz = (m[0] * a10 - m[1] * a00) + (m[3] * a11 - m[4] * a01) + (m[6] * a12 - m[7] * a02);
+      const scale = 1 / (Math.abs(m[0] * a00 + m[1] * a10 + m[2] * a20 + m[3] * a01 + m[4] * a11 + m[5] * a21
+        + m[6] * a02 + m[7] * a12 + m[8] * a22) + 1e-9);
+      const angle = Math.hypot(ox, oy, oz) * scale;
+      if (angle < 1e-7) break;
+      this.axis.set(ox, oy, oz).normalize();
+      q.premultiply(this.spin.setFromAxisAngle(this.axis, angle)).normalize();
+    }
+    R.setFromMatrix4(SCRATCH_M4.makeRotationFromQuaternion(q));
+
+    // Spin: angular momentum about the centre, through the inertia of the rigid shape.
+    const L = this.momentum.set(0, 0, 0);
+    const p = this.point;
+    for (let i = 0; i < count; i++) {
+      const o = (first + i) * FLOATS_PER_PARTICLE;
+      p.set(rest[i * 3], rest[i * 3 + 1], rest[i * 3 + 2]).applyMatrix3(R);
+      const ux = data[o + O_VELOCITY] - vx, uy = data[o + O_VELOCITY + 1] - vy, uz = data[o + O_VELOCITY + 2] - vz;
+      L.x += p.y * uz - p.z * uy;
+      L.y += p.z * ux - p.x * uz;
+      L.z += p.x * uy - p.y * ux;
+    }
+    // omega = R I0^-1 R^T L
+    const Rt = SCRATCH_M3.copy(R).transpose();
+    L.applyMatrix3(Rt).applyMatrix3(state.inertiaInverse).applyMatrix3(R);
+
+    state.position.set(cx, cy, cz);
+    state.velocity.set(vx, vy, vz);
+    state.angularVelocity.copy(L);
+  }
+
+  /**
+   * Friction against whatever the body is resting on, and the water's drag.
+   *
+   * In the solver a body is a blob of liquid, and liquid has no grip: left at that, a figure
+   * glides over a dry floor or a sand bank like a puck on ice, turning lazily, and never rolls.
+   * Here every point of the body that touches a wall or lies in sand becomes a contact. The
+   * body's weight (less whatever the water is carrying) is shared between them, and each one
+   * resists sliding with up to its share times the friction. Because that push acts at the
+   * contact, low down, not at the centre, it also turns the body: it rolls and tumbles
+   * instead of sliding, and stays put on a slope gentle enough for the friction to hold.
+   */
+  private touch(state: BodyState, data: Float32Array, seconds: number, gravity: THREE.Vector3): void {
+    const pull = gravity.length();
+    if (pull < 1) return;
+    const down = this.down.copy(gravity).divideScalar(pull);
+    const R = this.rotation.setFromMatrix4(SCRATCH_M4.makeRotationFromQuaternion(state.quaternion));
+    const p = this.point;
+    const { count, first, rest } = state;
+    if (this.contacts.length < count * 8 * 2) this.contacts = new Float32Array(count * 8 * 2);
+    const contacts = this.contacts;
+
+    let found = 0;
+    let loadShares = 0;
+    let wet = 0;
+    let weightSum = 0;
+    const add = (nx: number, ny: number, nz: number, share: number, friction: number): void => {
+      const c = found * 8;
+      contacts[c] = p.x; contacts[c + 1] = p.y; contacts[c + 2] = p.z;
+      contacts[c + 3] = nx; contacts[c + 4] = ny; contacts[c + 5] = nz;
+      contacts[c + 6] = share; contacts[c + 7] = friction;
+      loadShares += share;
+      found++;
+    };
+
+    for (let i = 0; i < count; i++) {
+      const o = (first + i) * FLOATS_PER_PARTICLE;
+      wet += data[o + O_WATER];
+      // The same rule as the solver: full weight in air, the floating weight in water.
+      const afloat = Math.min(1, data[o + O_WATER] / BODY_AFLOAT);
+      weightSum += 1 + (data[o + O_GRAVITY] - 1) * afloat;
+      p.set(rest[i * 3], rest[i * 3 + 1], rest[i * 3 + 2]).applyMatrix3(R);
+      const x = state.position.x + p.x, y = state.position.y + p.y, z = state.position.z + p.z;
+
+      // Walls that gravity presses the body against.
+      if (down.x < -0.1 && x < this.lower.x + WALL_TOUCH) add(1, 0, 0, -down.x, WALL_FRICTION);
+      else if (down.x > 0.1 && x > this.upper.x - WALL_TOUCH) add(-1, 0, 0, down.x, WALL_FRICTION);
+      if (down.y < -0.1 && y < this.lower.y + WALL_TOUCH) add(0, 1, 0, -down.y, WALL_FRICTION);
+      else if (down.y > 0.1 && y > this.upper.y - WALL_TOUCH) add(0, -1, 0, down.y, WALL_FRICTION);
+      if (down.z < -0.1 && z < this.lower.z + WALL_TOUCH) add(0, 0, 1, -down.z, WALL_FRICTION);
+      else if (down.z > 0.1 && z > this.upper.z - WALL_TOUCH) add(0, 0, -1, down.z, WALL_FRICTION);
+
+      // Sand it is lying on or in.
+      const sand = data[o + O_SAND];
+      if (sand > SAND_TOUCH) add(-down.x, -down.y, -down.z, sand, SAND_FRICTION);
+    }
+
+    // Water: slows drifting and spinning, and carries some or all of the weight.
+    const submerged = wet / count;
+    state.velocity.multiplyScalar(Math.exp(-WATER_DRAG * submerged * seconds));
+    state.angularVelocity.multiplyScalar(Math.exp(-WATER_SPIN_DRAG * submerged * seconds));
+    const grounded = THREE.MathUtils.clamp(1 - submerged / FLOATING_SHARE, 0, 1);
+
+    // Afloat: turn the face (the body's own +z) towards the glass (the box's +z).
+    if (submerged > 0.15) {
+      const face = this.dv.set(0, 0, 1).applyMatrix3(R);
+      // face x glass is the turn that brings one onto the other.
+      state.angularVelocity.x += -face.y * FACE_FORWARD * seconds * Math.min(1, submerged * 3);
+      state.angularVelocity.y += face.x * FACE_FORWARD * seconds * Math.min(1, submerged * 3);
+    }
+    if (found === 0 || grounded <= 0 || loadShares <= 0) return;
+
+    const settle = Math.exp(-GROUND_DRAG * grounded * seconds);
+    state.velocity.multiplyScalar(settle);
+    state.angularVelocity.multiplyScalar(settle);
+
+    // Impulse (in point masses times cells per second) the whole body's weight can give in this time.
+    const weight = weightSum * pull * grounded * seconds;
+    const v = state.velocity;
+    const w = state.angularVelocity;
+    const Rt = SCRATCH_M3.copy(R).transpose();
+
+    for (let pass = 0; pass < FRICTION_PASSES; pass++) {
+      const dv = this.dv.set(0, 0, 0);
+      const dL = this.dL.set(0, 0, 0);
+      for (let k = 0; k < found; k++) {
+        const c = k * 8;
+        const rx = contacts[c], ry = contacts[c + 1], rz = contacts[c + 2];
+        const nx = contacts[c + 3], ny = contacts[c + 4], nz = contacts[c + 5];
+        // How fast this point is sliding along the surface.
+        let sx = v.x + (w.y * rz - w.z * ry);
+        let sy = v.y + (w.z * rx - w.x * rz);
+        let sz = v.z + (w.x * ry - w.y * rx);
+        const into = sx * nx + sy * ny + sz * nz;
+        sx -= nx * into; sy -= ny * into; sz -= nz * into;
+        const speed = Math.hypot(sx, sy, sz);
+        if (speed < 1e-4) continue;
+        const most = (contacts[c + 7] * weight * contacts[c + 6]) / loadShares / FRICTION_PASSES;
+        // No more than it takes to stop the point (roughly: its share of the body's mass).
+        const enough = (speed * count * 0.25) / found;
+        const j = -Math.min(most, enough) / speed;
+        const jx = sx * j, jy = sy * j, jz = sz * j;
+        dv.x += jx; dv.y += jy; dv.z += jz;
+        dL.x += ry * jz - rz * jy;
+        dL.y += rz * jx - rx * jz;
+        dL.z += rx * jy - ry * jx;
+      }
+      v.addScaledVector(dv, 1 / count);
+      w.add(dL.applyMatrix3(Rt).applyMatrix3(state.inertiaInverse).applyMatrix3(R));
+    }
+  }
+
+  /**
+   * Stops bodies passing through each other. The solver only pushes them apart softly, the
+   * way two blobs of liquid resist merging, so pressed together they would sink into one
+   * another. Each body is treated as a ball of its own volume: two that overlap are moved
+   * apart, and stop moving towards each other.
+   */
+  private keepApart(): void {
+    const states = this.states;
+    const between = this.point;
+    for (let a = 0; a < states.length; a++) {
+      for (let b = a + 1; b < states.length; b++) {
+        const A = states[a], B = states[b];
+        between.copy(B.position).sub(A.position);
+        const distance = between.length();
+        const overlap = A.radius + B.radius - distance;
+        if (overlap <= 0) continue;
+        if (distance < 1e-4) between.set(1, 0, 0); else between.divideScalar(distance);
+
+        const shareA = B.count / (A.count + B.count); // the lighter one moves more
+        A.position.addScaledVector(between, -overlap * shareA);
+        B.position.addScaledVector(between, overlap * (1 - shareA));
+
+        const closing = (A.velocity.dot(between) - B.velocity.dot(between)) * (1 + BODY_BOUNCE);
+        if (closing > 0) {
+          A.velocity.addScaledVector(between, -closing * shareA);
+          B.velocity.addScaledVector(between, closing * (1 - shareA));
+        }
+      }
+    }
+  }
+
+  /**
+   * A finger moving against a body carries it along. The solver alone only brushes it (the
+   * finger stops on top of a figure rather than going through it), so a swipe would slide over
+   * a figure and leave it almost where it was.
+   */
+  private followFingers(solver: FluidSolver, seconds: number): void {
+    const share = Math.min(1, FINGER_PUSH * seconds);
+    const offset = this.point;
+    for (const finger of solver.fingers) {
+      const radius = finger.radius.value as number;
+      if (radius <= 0) continue;
+      const base = finger.base.value as THREE.Vector3;
+      const tip = finger.tip.value as THREE.Vector3;
+      const speed = finger.velocity.value as THREE.Vector3;
+      const axis = this.dv.copy(tip).sub(base);
+      const lengthSq = Math.max(axis.lengthSq(), 1e-4);
+      for (const state of this.states) {
+        const along = THREE.MathUtils.clamp(offset.copy(state.position).sub(base).dot(axis) / lengthSq, 0, 1);
+        offset.copy(state.position).sub(base).addScaledVector(axis, -along); // from the finger to the body
+        const gap = offset.length() - radius - state.radius;
+        if (gap > 0) continue;
+        // Only the finger's motion towards the body counts: it pushes, it does not pull.
+        const towards = offset.lengthSq() > 1e-6 ? this.dL.copy(offset).normalize() : this.dL.set(0, 0, 0);
+        const closing = speed.dot(towards) - state.velocity.dot(towards);
+        if (closing > 0) state.velocity.addScaledVector(towards, closing * share);
+
+        // A fingertip resting squarely on a figure also grips it: the figure stays under the
+        // finger and goes where the finger goes, instead of squirting out sideways. (A glancing
+        // touch does not grip; that still pushes the figure aside.)
+        const squarely = 1 - THREE.MathUtils.smoothstep(Math.sqrt(offset.lengthSq() - Math.min(offset.lengthSq(), (offset.dot(axis) ** 2) / lengthSq)) / state.radius, 0.5, 0.9);
+        if (along >= 1 && squarely > 0) {
+          const hold = Math.min(1, FINGER_GRIP * seconds) * squarely;
+          const slide = this.dL.copy(state.velocity).sub(speed);
+          // (Plus a pull back under the fingertip, or a figure that lags a little behind a
+          // moving finger would slip out from under it and be left behind.)
+          slide.addScaledVector(offset, FINGER_RECENTRE);
+          slide.addScaledVector(axis, -slide.dot(axis) / lengthSq); // only the sideways part
+          state.velocity.addScaledVector(slide, -hold);
+        }
+      }
+    }
+  }
+
+  /** Carry a pose forward by `seconds` at its current motion. */
+  private advance(state: BodyState, seconds: number): void {
+    if (seconds <= 0) return;
+    state.position.addScaledVector(state.velocity, seconds);
+    const angle = state.angularVelocity.length() * seconds;
+    if (angle > 1e-7) {
+      this.axis.copy(state.angularVelocity).normalize();
+      state.quaternion.premultiply(this.spin.setFromAxisAngle(this.axis, angle)).normalize();
+    }
+  }
+
+  /** Push a body back inside the container if any of it has gone through a wall. */
+  private keepInside(state: BodyState): void {
+    const R = this.rotation.setFromMatrix4(SCRATCH_M4.makeRotationFromQuaternion(state.quaternion));
+    const p = this.point;
+    const min = SCRATCH_MIN.setScalar(Infinity);
+    const max = SCRATCH_MAX.setScalar(-Infinity);
+    for (let i = 0; i < state.count; i++) {
+      p.set(state.rest[i * 3], state.rest[i * 3 + 1], state.rest[i * 3 + 2]).applyMatrix3(R);
+      min.min(p);
+      max.max(p);
+    }
+
+    for (const axis of ['x', 'y', 'z'] as const) {
+      const low = this.lower[axis] - (state.position[axis] + min[axis]);
+      const high = state.position[axis] + max[axis] - this.upper[axis];
+      if (low > 0) {
+        state.position[axis] += low;
+        if (state.velocity[axis] < 0) state.velocity[axis] = 0;
+      } else if (high > 0) {
+        state.position[axis] -= high;
+        if (state.velocity[axis] > 0) state.velocity[axis] = 0;
+      }
+    }
+  }
+
+  /** Write a body's particles in their exact rigid positions, with the body's motion. */
+  private writeBody(state: BodyState, target: Float32Array): void {
+    const R = this.rotation.setFromMatrix4(SCRATCH_M4.makeRotationFromQuaternion(state.quaternion));
+    const { x: cx, y: cy, z: cz } = state.position;
+    const { x: vx, y: vy, z: vz } = state.velocity;
+    const { x: wx, y: wy, z: wz } = state.angularVelocity;
+    const p = this.point;
+
+    for (let i = 0; i < state.count; i++) {
+      const o = (state.first + i) * FLOATS_PER_PARTICLE;
+      p.set(state.rest[i * 3], state.rest[i * 3 + 1], state.rest[i * 3 + 2]).applyMatrix3(R);
+
+      target[o + O_POSITION] = cx + p.x;
+      target[o + O_POSITION + 1] = cy + p.y;
+      target[o + O_POSITION + 2] = cz + p.z;
+
+      // Velocity of a point on a spinning body: v + omega x r.
+      target[o + O_VELOCITY] = vx + (wy * p.z - wz * p.y);
+      target[o + O_VELOCITY + 1] = vy + (wz * p.x - wx * p.z);
+      target[o + O_VELOCITY + 2] = vz + (wx * p.y - wy * p.x);
+
+      // C is how velocity varies around the particle; for pure spin, C d = omega x d.
+      target[o + O_C] = 0; target[o + O_C + 1] = wz; target[o + O_C + 2] = -wy;
+      target[o + O_C + 4] = -wz; target[o + O_C + 5] = 0; target[o + O_C + 6] = wx;
+      target[o + O_C + 8] = wy; target[o + O_C + 9] = -wx; target[o + O_C + 10] = 0;
+    }
+  }
+}
+
+const SCRATCH_M4 = new THREE.Matrix4();
+const SCRATCH_M3 = new THREE.Matrix3();
+const SCRATCH_MIN = new THREE.Vector3();
+const SCRATCH_MAX = new THREE.Vector3();
