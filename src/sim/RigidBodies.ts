@@ -17,6 +17,8 @@ export interface BodyShape {
   points: Float32Array;
   /** Gravity pull on each point relative to water. Under 1 floats; uneven values set which side rides low. */
   gravityScales: Float32Array;
+  /** False for a thing with no face: it is not turned towards the glass while it floats. (Figures are.) */
+  turnsToFace?: boolean;
 }
 
 export interface BodyPlacement {
@@ -41,6 +43,8 @@ interface BodyState extends Body {
   inertiaInverse: THREE.Matrix3;
   /** Average pull of gravity on the body's points, relative to water (its weight per point). */
   weightScale: number;
+  /** Whether it turns its face to the glass when afloat. */
+  turnsToFace: boolean;
   /** Share of the body's points that lie in sand (0 to 1), as last measured. */
   inSand: number;
   /** True while water is carrying the body's weight. */
@@ -145,9 +149,11 @@ const BODY_BOUNCE = 0.2;
  * In sand all three are cut (to GRAB_IN_SAND at the most, for a figure well buried): the figure
  * lags behind the finger, which is what makes dragging it through sand feel like work.
  */
-const GRAB_PULL = 18;
-const GRAB_FASTEST = 110;
-const GRAB_GRIP = 30;
+const GRAB_PULL = 30;
+const GRAB_FASTEST = 200;
+const GRAB_GRIP = 45;
+/** The fastest a thing can be thrown, in cells per second. */
+const THROW_FASTEST = 260;
 const GRAB_IN_SAND = 0.45;
 /** How quickly a held figure stops spinning (per second). */
 const GRAB_STEADIES = 8;
@@ -171,6 +177,8 @@ export class RigidBodies {
 
   /** Which figure each finger has hold of, if any (the Fingers object's own list). */
   grabs: readonly ({ body: { position: THREE.Vector3 }; target: THREE.Vector3 } | null)[] = [];
+  /** Things just let go of, with their throw (the Fingers object's own list; emptied here as they are taken up). */
+  throws: { body: { position: THREE.Vector3 }; velocity: THREE.Vector3 }[] = [];
 
   private solver: FluidSolver | null = null;
   private readback: THREE.ReadbackBuffer | null = null;
@@ -224,6 +232,7 @@ export class RigidBodies {
         quaternion: placements[index].quaternion.clone(),
         velocity: new THREE.Vector3(),
         angularVelocity: new THREE.Vector3(),
+        turnsToFace: shape.turnsToFace ?? true,
         inSand: 0,
         afloat: false,
         sinceContact: 1,
@@ -437,7 +446,11 @@ export class RigidBodies {
     const submerged = wet / count;
     state.velocity.multiplyScalar(Math.exp(-WATER_DRAG * submerged * seconds));
     state.angularVelocity.multiplyScalar(Math.exp(-WATER_SPIN_DRAG * submerged * seconds));
-    const grounded = THREE.MathUtils.clamp(1 - submerged / FLOATING_SHARE, 0, 1);
+    // (How much of its weight the water carries. Something lighter than water is carried
+    // altogether once enough of it is under; something heavier, a rock, only by the share that
+    // water weighs of it, however deep it lies.)
+    const carried = state.weightScale < 1 ? submerged / FLOATING_SHARE : submerged / state.weightScale;
+    const grounded = THREE.MathUtils.clamp(1 - carried, 0, 1);
     state.afloat = grounded <= 0.5;
     state.sinceContact = found > 0 ? 0 : state.sinceContact + seconds;
     const onGround = !state.afloat && state.sinceContact < CONTACT_LINGERS;
@@ -451,7 +464,7 @@ export class RigidBodies {
     state.angularVelocity.multiplyScalar(Math.exp(-SAND_SPIN_DRAG * state.inSand * seconds));
 
     // Afloat: turn the face (the body's own +z) towards the glass (the box's +z).
-    if (submerged > 0.15) {
+    if (state.turnsToFace && submerged > 0.15) {
       const face = this.dv.set(0, 0, 1).applyMatrix3(R);
       // face x glass is the turn that brings one onto the other.
       state.angularVelocity.x += -face.y * FACE_FORWARD * seconds * Math.min(1, submerged * 3);
@@ -573,8 +586,19 @@ export class RigidBodies {
     });
   }
 
-  /** Takes each figure a finger has hold of towards that finger (see GRAB_PULL). */
+  /** Takes each figure a finger has hold of towards that finger (see GRAB_PULL), and sends off any just thrown. */
   private carry(seconds: number): void {
+    for (const thrown of this.throws) {
+      const state = this.states.find((candidate) => candidate === thrown.body);
+      if (!state) continue;
+      // (Something buried in sand comes out of it slower.)
+      const ease = THREE.MathUtils.lerp(1, GRAB_IN_SAND, THREE.MathUtils.smoothstep(state.inSand, SAND_HOLDS[0], SAND_HOLDS[1]));
+      state.velocity.copy(thrown.velocity).multiplyScalar(ease).clampLength(0, THROW_FASTEST);
+      state.atRest = false;
+      state.stillFor = 0;
+    }
+    this.throws.length = 0;
+
     for (const grab of this.grabs) {
       if (!grab) continue;
       const state = this.states.find((candidate) => candidate === grab.body);

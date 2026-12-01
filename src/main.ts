@@ -8,6 +8,7 @@ import { WaterRenderer, tiledWallMaterial } from './render/WaterRenderer';
 import { SandRenderer } from './render/SandRenderer';
 import { RigidBodies } from './sim/RigidBodies';
 import { loadCharacter, type CharacterId } from './characters/Character';
+import { makeRock } from './objects/Rock';
 
 // ---- tuning -------------------------------------------------------------------------------
 
@@ -47,6 +48,8 @@ const TIME_SCALE = fixedSpeed ? Math.min(3, Math.max(0.5, fixedSpeed)) : 1;
 const SLOWER_TIME_SCALE = 1;
 const CAMERA_FOV = 28; // degrees; smaller = flatter, larger = deeper-looking box
 const CHARACTERS: CharacterId[] = ['chiikawa', 'hachiware', 'usagi'];
+/** The rocks' sizes (about half the longest side, in cells), one entry per rock. */
+const ROCKS = LITE ? [2.2, 1.6, 2.6] : [2.4, 1.6, 3.0, 2.0];
 const CHARACTER_CELLS = LITE ? 6.4 : 8; // grid cells per model unit: the characters are about 0.8 units wide
 
 // -------------------------------------------------------------------------------------------
@@ -143,23 +146,40 @@ async function boot(): Promise<void> {
   const characters = query.get('characters') === '0'
     ? []
     : await Promise.all(CHARACTERS.map((id) => loadCharacter(id, CHARACTER_CELLS)));
+  // Rocks: a few stones of different sizes to pick up and drop. `?rocks=0` leaves them out,
+  // `?rocks=6` asks for six.
+  const rockCount = query.get('rocks') === null ? ROCKS.length : THREE.MathUtils.clamp(Math.round(Number(query.get('rocks')) || 0), 0, 8);
+  const rocks = Array.from({ length: rockCount }, (_, index) => makeRock(index + 1, ROCKS[index % ROCKS.length]));
+  // Everything solid, figures first: each has a physics shape and something to draw.
+  const things = [...characters, ...rocks];
   const bodies = new RigidBodies(
-    characters.map((character) => character.shape),
-    // Spread across the width, high up, facing the glass; they drop into the water from there.
-    characters.map((_, index) => ({
-      position: new THREE.Vector3(
-        WALL + (innerX * (index + 1)) / (characters.length + 1),
-        WALL + innerY * 0.8,
-        WALL + DEPTH_CELLS * 0.5,
-      ),
-      quaternion: new THREE.Quaternion(),
-    })),
+    things.map((thing) => thing.shape),
+    [
+      // Figures: spread across the width, high up, facing the glass; they drop into the water from there.
+      ...characters.map((_, index) => ({
+        position: new THREE.Vector3(
+          WALL + (innerX * (index + 1)) / (characters.length + 1),
+          WALL + innerY * 0.8,
+          WALL + DEPTH_CELLS * 0.5,
+        ),
+        quaternion: new THREE.Quaternion(),
+      })),
+      // Rocks: in the gaps between and beside the figures, a little lower, each turned differently.
+      ...rocks.map((_, index) => ({
+        position: new THREE.Vector3(
+          WALL + (innerX * (index + 0.5)) / Math.max(1, rocks.length),
+          WALL + innerY * 0.62,
+          WALL + DEPTH_CELLS * (0.35 + 0.3 * ((index * 0.618) % 1)),
+        ),
+        quaternion: new THREE.Quaternion().setFromEuler(new THREE.Euler(index * 1.3, index * 2.1, index * 0.7)),
+      })),
+    ],
     grid,
   );
 
   const solver = new FluidSolver({ grid, particleCount, sandCount, bodyParticles: bodies.particleData });
   bodies.attach(solver);
-  for (const character of characters) scene.add(character.object);
+  for (const thing of things) scene.add(thing.object);
   // `?view=balls` shows the raw particles instead of the water surface.
   const showBalls = query.get('view') === 'balls';
   if (showBalls) scene.add(solver.mesh);
@@ -183,9 +203,9 @@ async function boot(): Promise<void> {
   // The inside of the container. Only inner faces are drawn, so the face towards the
   // viewer (the glass) is see-through.
   const wallUp = uniform(new THREE.Vector3(0, 1, 0));
-  const casters = characters.map((character) => ({
+  const casters = things.map((thing) => ({
     position: uniform(new THREE.Vector3()),
-    radius: Math.cbrt((3 * character.shape.points.length) / 3 / (4 * Math.PI * 1.5)),
+    radius: Math.cbrt((3 * thing.shape.points.length) / 3 / (4 * Math.PI * 1.5)),
   }));
   const box = new THREE.Mesh(
     new THREE.BoxGeometry(innerX, innerY, DEPTH_CELLS),
@@ -275,6 +295,7 @@ async function boot(): Promise<void> {
   const hint = document.getElementById('hint') as HTMLElement;
   const fingers = new Fingers(canvas, solver, () => glassView, () => bodies.bodies);
   bodies.grabs = fingers.grabs;
+  bodies.throws = fingers.throws;
   let timeScale = TIME_SCALE;
   fingers.timeScale = timeScale;
   // The hint has done its job once anything has been touched, or after a while.
@@ -409,9 +430,9 @@ async function boot(): Promise<void> {
     bodies.beforeStep();
     solver.step(renderer, dt * timeScale);
     bodies.afterStep(renderer);
-    characters.forEach((character, index) => {
-      character.object.position.copy(bodies.bodies[index].position);
-      character.object.quaternion.copy(bodies.bodies[index].quaternion);
+    things.forEach((thing, index) => {
+      thing.object.position.copy(bodies.bodies[index].position);
+      thing.object.quaternion.copy(bodies.bodies[index].quaternion);
       casters[index].position.value.copy(bodies.bodies[index].position);
     });
     if (tilt.gravity.lengthSq() > 1e-6) wallUp.value.copy(tilt.gravity).negate().normalize();

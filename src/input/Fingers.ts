@@ -53,6 +53,13 @@ const GRAB_WITHIN = 1.0;
 const GRAB_PAST = 2.0;
 /** A wake behind a dragged figure is this much stronger than behind a bare finger. */
 const GRAB_WAKE = 2.2;
+/**
+ * Throwing. On release a held thing is given the speed its hold point had over the last
+ * THROW_WINDOW seconds: a flick is short, and the hold point's speed over a whole frame or two
+ * is what the hand meant. (Before, the thing kept only the speed it had itself reached while
+ * catching up with the finger, which for a quick flick was under half.)
+ */
+const THROW_WINDOW = 0.06;
 /** A touch that has moved further than this (as a fraction of half the screen) is a swipe, not a tap. */
 const SWIPE_TRAVEL = 0.12;
 /** Fastest sideways speed passed to the solver, in cells per second. */
@@ -73,6 +80,12 @@ export interface Obstacle {
 export interface Grab {
   body: Obstacle;
   target: THREE.Vector3;
+}
+
+/** A thing a finger has just let go of, and how fast (cells per second of the box's time) it was thrown. */
+export interface Throw {
+  body: Obstacle;
+  velocity: THREE.Vector3;
 }
 
 /** Where the glass sits and how the camera sees it, all in cells. */
@@ -106,6 +119,10 @@ interface Finger {
   /** The figure this finger has hold of (null for none), and how far behind the glass it was picked up. */
   grab: Obstacle | null;
   grabAlong: number;
+  /** Where the hold point has been lately, for the speed of a throw: seconds since the touch, and position. */
+  grabTrail: { t: number; p: THREE.Vector3 }[];
+  /** Seconds since the touch began, counting every frame (unlike `age`). */
+  clock: number;
   /** False until the first frame has looked for a figure under the touch. */
   looked: boolean;
   /** Ripple events not yet sent: the touch-down and the lift each fire once. */
@@ -128,6 +145,8 @@ export class Fingers {
   /** The figure each finger slot has hold of this frame, or null. Read by the figures (RigidBodies). */
   readonly grabs: (Grab | null)[] = Array.from({ length: MAX_FINGERS }, () => null);
   private readonly grabTargets = Array.from({ length: MAX_FINGERS }, () => new THREE.Vector3());
+  /** Things let go of and not yet taken up by the figures (RigidBodies empties this). */
+  readonly throws: Throw[] = [];
 
   /** This frame's disturbances for the ripple layer, one entry per finger slot. */
   readonly ripples: RippleSource[] = Array.from({ length: MAX_FINGERS }, () => ({
@@ -208,7 +227,25 @@ export class Fingers {
           }
         }
       }
-      if (!held) finger.grab = null; // lifted: let go
+      finger.clock += dt;
+      if (!held && finger.grab) {
+        // Lifted while holding something: throw it, at the speed the hold point had lately,
+        // and take the finger out of the box at once. (Left to pull out slowly, the finger sat
+        // in the middle of the thing it had just let go of, and held it back.)
+        const trail = finger.grabTrail;
+        const first = trail[0];
+        const last = trail[trail.length - 1];
+        const velocity = new THREE.Vector3();
+        if (first && last && last.t - first.t > 0.005) {
+          velocity.copy(last.p).sub(first.p).divideScalar((last.t - first.t) * this.timeScale);
+        }
+        this.throws.push({ body: finger.grab, velocity });
+        ripple.position.set(finger.ndc.x * 0.5 + 0.5, 0.5 - finger.ndc.y * 0.5);
+        ripple.strength = RIPPLE_LIFT;
+        this.slots[index] = null;
+        target.radius.value = 0;
+        return;
+      }
       if (finger.grab) {
         // Holding a figure: the fingertip stays just past the figure's middle, wherever that is.
         this.sideways.copy(finger.grab.position).sub(this.newBase);
@@ -220,6 +257,8 @@ export class Fingers {
           body: finger.grab,
           target: this.grabTargets[index].copy(this.newBase).addScaledVector(this.direction, finger.grabAlong),
         };
+        finger.grabTrail.push({ t: finger.clock, p: this.grabTargets[index].clone() });
+        while (finger.grabTrail.length > 2 && finger.clock - finger.grabTrail[0].t > THROW_WINDOW) finger.grabTrail.shift();
       }
       for (const obstacle of this.obstacles()) {
         if (obstacle === finger.grab) continue;
@@ -296,6 +335,8 @@ export class Fingers {
       velocity: new THREE.Vector3(),
       grab: null,
       grabAlong: 0,
+      grabTrail: [],
+      clock: 0,
       looked: false,
       touchPending: true,
       liftPending: false,
