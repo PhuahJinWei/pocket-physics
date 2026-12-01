@@ -41,6 +41,21 @@ interface BodyState extends Body {
   inertiaInverse: THREE.Matrix3;
   /** Average pull of gravity on the body's points, relative to water (its weight per point). */
   weightScale: number;
+  /** Share of the body's points that lie in sand (0 to 1), as last measured. */
+  inSand: number;
+  /** True while water is carrying the body's weight. */
+  afloat: boolean;
+  /** Seconds since any point of the body last touched a wall or sand. */
+  sinceContact: number;
+  /** Seconds the body has been grounded and nearly still. */
+  stillFor: number;
+  /** While at rest: the pose it is held in, and which way was down when it came to rest. */
+  atRest: boolean;
+  restPosition: THREE.Vector3;
+  restQuaternion: THREE.Quaternion;
+  restDown: THREE.Vector3;
+  /** True if a finger touched it this frame. */
+  touched: boolean;
 }
 
 /** Keep particles this far inside the walls, so a body never rests with particles pinned on them. */
@@ -59,14 +74,51 @@ const SAND_FRICTION = 0.6;
  */
 const FLOATING_SHARE = 0.4;
 /** How quickly water slows a fully submerged body's drift and spin (per second). */
-const WATER_DRAG = 0.8;
-const WATER_SPIN_DRAG = 2.5;
+const WATER_DRAG = 2.2;
+const WATER_SPIN_DRAG = 4;
+/**
+ * How quickly sand slows a body lying in it (per second, for a body wholly buried; in
+ * proportion for one partly in). Moving through sand means shoving sand aside, which plain
+ * sliding friction does not account for: without this a half-buried figure could be flicked
+ * about as if it lay on a table.
+ */
+const SAND_DRAG = 16;
+const SAND_SPIN_DRAG = 12;
+/** How much of a finger's push is lost on a body lying in sand: none with less than the first share of it buried, this much (the third value) from the second. */
+const SAND_HOLDS = [0.12, 0.5, 0.65];
+/**
+ * Coming to rest. In the solver a body is never quite still: the forces holding it up do not
+ * cancel exactly, and left alone a figure lying on sand creeps and slowly rolls over. So a
+ * grounded body that has been slower than REST_SPEED (cells per second) and REST_SPIN (radians
+ * per second) for REST_AFTER seconds is held exactly where it is. It is let go again when
+ * something really moves it (the solver gives it more than WAKE_SPEED or WAKE_SPIN in one
+ * frame), when a finger touches it, when water lifts it, or when the box is turned more than
+ * WAKE_TURN degrees from how it stood.
+ */
+const REST_SPEED = 1.2;
+const REST_SPIN = 0.5;
+const REST_AFTER = 0.5;
+const WAKE_SPEED = 1.5;
+const WAKE_SPIN = 0.8;
+const WAKE_TURN = 4;
 /**
  * How quickly a grounded body loses speed on top of plain friction (per second): the give of
  * sand under it and of its own soft shape. It is what stops a pushed figure dead when the
  * finger lets go, instead of coasting on.
  */
 const GROUND_DRAG = 2;
+/**
+ * A body resting on a hard wall touches it at only a few points, and as it rocks there are
+ * moments when none is quite close enough to count. It still counts as on the ground for this
+ * long (seconds) after the last contact; otherwise its drag came and went, it never came to
+ * rest, and a figure nudged on bare tile rolled on and on.
+ */
+const CONTACT_LINGERS = 0.3;
+/**
+ * Rolling resistance: how quickly a body on the ground loses its spin (per second), on top of
+ * GROUND_DRAG. A soft toy does not roll like a marble.
+ */
+const ROLL_DRAG = 3.5;
 /**
  * A floating figure slowly turns its face to the glass, like a bath toy with a keel (radians
  * per second squared at a right angle). Otherwise they mostly float showing their blank backs.
@@ -87,6 +139,18 @@ const FINGER_GRIP = 60;
 const FINGER_RECENTRE = 8;
 /** How springy a knock between two bodies is: 0 = they stop dead against each other, 1 = full bounce. */
 const BODY_BOUNCE = 0.2;
+/**
+ * A figure a finger has hold of heads for the finger at this rate (per second of the gap), no
+ * faster than GRAB_FASTEST cells per second, and takes up that speed at GRAB_GRIP per second.
+ * In sand all three are cut (to GRAB_IN_SAND at the most, for a figure well buried): the figure
+ * lags behind the finger, which is what makes dragging it through sand feel like work.
+ */
+const GRAB_PULL = 18;
+const GRAB_FASTEST = 110;
+const GRAB_GRIP = 30;
+const GRAB_IN_SAND = 0.45;
+/** How quickly a held figure stops spinning (per second). */
+const GRAB_STEADIES = 8;
 
 const O_POSITION = 0;
 /** Written by the solver for body points: how much sand, and how much water, surrounds the point (0 to 1). */
@@ -104,6 +168,9 @@ export class RigidBodies {
   private readonly states: BodyState[] = [];
   private readonly lower = new THREE.Vector3();
   private readonly upper = new THREE.Vector3();
+
+  /** Which figure each finger has hold of, if any (the Fingers object's own list). */
+  grabs: readonly ({ body: { position: THREE.Vector3 }; target: THREE.Vector3 } | null)[] = [];
 
   private solver: FluidSolver | null = null;
   private readback: THREE.ReadbackBuffer | null = null;
@@ -157,6 +224,15 @@ export class RigidBodies {
         quaternion: placements[index].quaternion.clone(),
         velocity: new THREE.Vector3(),
         angularVelocity: new THREE.Vector3(),
+        inSand: 0,
+        afloat: false,
+        sinceContact: 1,
+        stillFor: 0,
+        atRest: false,
+        restPosition: new THREE.Vector3(),
+        restQuaternion: new THREE.Quaternion(),
+        restDown: new THREE.Vector3(),
+        touched: false,
       };
       this.states.push(state);
 
@@ -195,8 +271,11 @@ export class RigidBodies {
       this.touch(state, this.fresh, covered, solver.gravity.value as THREE.Vector3);
     }
     this.keepApart();
+    for (const state of this.states) state.touched = false;
     this.followFingers(solver, covered);
+    this.carry(covered);
     for (const state of this.states) {
+      this.settle(state, covered, solver.gravity.value as THREE.Vector3);
       this.advance(state, elapsed);
       this.keepInside(state);
       this.writeBody(state, target);
@@ -318,6 +397,7 @@ export class RigidBodies {
     let loadShares = 0;
     let wet = 0;
     let weightSum = 0;
+    let buried = 0;
     const add = (nx: number, ny: number, nz: number, share: number, friction: number): void => {
       const c = found * 8;
       contacts[c] = p.x; contacts[c + 1] = p.y; contacts[c + 2] = p.z;
@@ -346,14 +426,29 @@ export class RigidBodies {
 
       // Sand it is lying on or in.
       const sand = data[o + O_SAND];
-      if (sand > SAND_TOUCH) add(-down.x, -down.y, -down.z, sand, SAND_FRICTION);
+      if (sand > SAND_TOUCH) {
+        add(-down.x, -down.y, -down.z, sand, SAND_FRICTION);
+        buried++;
+      }
     }
+    state.inSand = buried / count;
 
     // Water: slows drifting and spinning, and carries some or all of the weight.
     const submerged = wet / count;
     state.velocity.multiplyScalar(Math.exp(-WATER_DRAG * submerged * seconds));
     state.angularVelocity.multiplyScalar(Math.exp(-WATER_SPIN_DRAG * submerged * seconds));
     const grounded = THREE.MathUtils.clamp(1 - submerged / FLOATING_SHARE, 0, 1);
+    state.afloat = grounded <= 0.5;
+    state.sinceContact = found > 0 ? 0 : state.sinceContact + seconds;
+    const onGround = !state.afloat && state.sinceContact < CONTACT_LINGERS;
+    if (onGround) {
+      const settle = Math.exp(-GROUND_DRAG * grounded * seconds);
+      state.velocity.multiplyScalar(settle);
+      state.angularVelocity.multiplyScalar(settle * Math.exp(-ROLL_DRAG * grounded * seconds));
+    }
+    // Sand: shoving through it takes effort, the more of the body is in it.
+    state.velocity.multiplyScalar(Math.exp(-SAND_DRAG * state.inSand * seconds));
+    state.angularVelocity.multiplyScalar(Math.exp(-SAND_SPIN_DRAG * state.inSand * seconds));
 
     // Afloat: turn the face (the body's own +z) towards the glass (the box's +z).
     if (submerged > 0.15) {
@@ -363,10 +458,6 @@ export class RigidBodies {
       state.angularVelocity.y += face.x * FACE_FORWARD * seconds * Math.min(1, submerged * 3);
     }
     if (found === 0 || grounded <= 0 || loadShares <= 0) return;
-
-    const settle = Math.exp(-GROUND_DRAG * grounded * seconds);
-    state.velocity.multiplyScalar(settle);
-    state.angularVelocity.multiplyScalar(settle);
 
     // Impulse (in point masses times cells per second) the whole body's weight can give in this time.
     const weight = weightSum * pull * grounded * seconds;
@@ -443,23 +534,27 @@ export class RigidBodies {
   private followFingers(solver: FluidSolver, seconds: number): void {
     const share = Math.min(1, FINGER_PUSH * seconds);
     const offset = this.point;
-    for (const finger of solver.fingers) {
+    solver.fingers.forEach((finger, slot) => {
       const radius = finger.radius.value as number;
-      if (radius <= 0) continue;
+      if (radius <= 0) return;
+      const holding = this.grabs[slot]?.body ?? null;
       const base = finger.base.value as THREE.Vector3;
       const tip = finger.tip.value as THREE.Vector3;
       const speed = finger.velocity.value as THREE.Vector3;
       const axis = this.dv.copy(tip).sub(base);
       const lengthSq = Math.max(axis.lengthSq(), 1e-4);
       for (const state of this.states) {
+        if (state === holding) continue; // carried, not pushed (see carry)
         const along = THREE.MathUtils.clamp(offset.copy(state.position).sub(base).dot(axis) / lengthSq, 0, 1);
         offset.copy(state.position).sub(base).addScaledVector(axis, -along); // from the finger to the body
         const gap = offset.length() - radius - state.radius;
         if (gap > 0) continue;
+        state.touched = true;
+        const free = 1 - SAND_HOLDS[2] * THREE.MathUtils.smoothstep(state.inSand, SAND_HOLDS[0], SAND_HOLDS[1]);
         // Only the finger's motion towards the body counts: it pushes, it does not pull.
         const towards = offset.lengthSq() > 1e-6 ? this.dL.copy(offset).normalize() : this.dL.set(0, 0, 0);
         const closing = speed.dot(towards) - state.velocity.dot(towards);
-        if (closing > 0) state.velocity.addScaledVector(towards, closing * share);
+        if (closing > 0) state.velocity.addScaledVector(towards, closing * share * free);
 
         // A fingertip resting squarely on a figure also grips it: the figure stays under the
         // finger and goes where the finger goes, instead of squirting out sideways. (A glancing
@@ -475,6 +570,60 @@ export class RigidBodies {
           state.velocity.addScaledVector(slide, -hold);
         }
       }
+    });
+  }
+
+  /** Takes each figure a finger has hold of towards that finger (see GRAB_PULL). */
+  private carry(seconds: number): void {
+    for (const grab of this.grabs) {
+      if (!grab) continue;
+      const state = this.states.find((candidate) => candidate === grab.body);
+      if (!state) continue;
+      state.touched = true;
+      const ease = THREE.MathUtils.lerp(1, GRAB_IN_SAND, THREE.MathUtils.smoothstep(state.inSand, SAND_HOLDS[0], SAND_HOLDS[1]));
+      const wanted = this.dv.copy(grab.target).sub(state.position).multiplyScalar(GRAB_PULL * ease).clampLength(0, GRAB_FASTEST * ease);
+      state.velocity.lerp(wanted, Math.min(1, GRAB_GRIP * ease * seconds));
+      state.angularVelocity.multiplyScalar(Math.exp(-GRAB_STEADIES * seconds));
+    }
+  }
+
+  /** Brings a grounded, nearly still body to rest, and lets it go again when something moves it (see REST_SPEED). */
+  private settle(state: BodyState, seconds: number, gravity: THREE.Vector3): void {
+    const pull = gravity.length();
+    const down = this.down.copy(gravity).divideScalar(Math.max(pull, 1e-6));
+    // Speed across the ground only. On a hard floor the solver hands back, every frame, the
+    // fall that the floor is about to stop (a few cells per second straight down), and that
+    // is not the body moving.
+    const falling = Math.max(0, state.velocity.dot(down));
+    const speed = this.dv.copy(state.velocity).addScaledVector(down, -falling).length();
+    const turning = state.angularVelocity.length();
+
+    if (state.atRest) {
+      // (It went to rest touching something. If it no longer is, what it rested on has gone.)
+      const moved = state.touched || state.afloat || pull < 1 || state.sinceContact > CONTACT_LINGERS
+        || speed > WAKE_SPEED || turning > WAKE_SPIN
+        || THREE.MathUtils.radToDeg(down.angleTo(state.restDown)) > WAKE_TURN;
+      if (moved) {
+        state.atRest = false;
+        state.stillFor = 0;
+        return;
+      }
+      state.position.copy(state.restPosition);
+      state.quaternion.copy(state.restQuaternion);
+      state.velocity.set(0, 0, 0);
+      state.angularVelocity.set(0, 0, 0);
+      return;
+    }
+
+    const still = !state.afloat && state.sinceContact < CONTACT_LINGERS && !state.touched && pull >= 1
+      && speed < REST_SPEED && turning < REST_SPIN;
+    state.stillFor = still ? state.stillFor + seconds : 0;
+    // (Only on a frame when it is actually touching: held in that pose, it then stays touching.)
+    if (state.stillFor >= REST_AFTER && state.sinceContact === 0) {
+      state.atRest = true;
+      state.restPosition.copy(state.position);
+      state.restQuaternion.copy(state.quaternion);
+      state.restDown.copy(down);
     }
   }
 

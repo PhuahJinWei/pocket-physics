@@ -39,6 +39,20 @@ const MIN_TAP_DEPTH = 0.7;
  */
 const TAP_WIDTH = 0.5;
 const FILL_OUT_SECONDS = 0.4;
+/**
+ * Grabbing. A touch that lands on a figure (within this share of its radius, seen from the
+ * front) takes hold of it: the figure then goes where the finger goes, at the distance behind
+ * the glass it was picked up at, until the finger lifts.
+ */
+const GRAB_WITHIN = 1.0;
+/**
+ * While it holds a figure the fingertip reaches this far (cells) past the figure's middle, so
+ * that it ploughs the sand and stirs the water the figure is dragged through, and the drag
+ * leaves its furrow and its wake.
+ */
+const GRAB_PAST = 2.0;
+/** A wake behind a dragged figure is this much stronger than behind a bare finger. */
+const GRAB_WAKE = 2.2;
 /** A touch that has moved further than this (as a fraction of half the screen) is a swipe, not a tap. */
 const SWIPE_TRAVEL = 0.12;
 /** Fastest sideways speed passed to the solver, in cells per second. */
@@ -53,6 +67,12 @@ const RIPPLE_LIFT = 0.45;
 export interface Obstacle {
   position: THREE.Vector3;
   radius: number;
+}
+
+/** A figure a finger has hold of, and where the finger wants it. */
+export interface Grab {
+  body: Obstacle;
+  target: THREE.Vector3;
 }
 
 /** Where the glass sits and how the camera sees it, all in cells. */
@@ -83,6 +103,11 @@ interface Finger {
   base: THREE.Vector3;
   hasBase: boolean;
   velocity: THREE.Vector3;
+  /** The figure this finger has hold of (null for none), and how far behind the glass it was picked up. */
+  grab: Obstacle | null;
+  grabAlong: number;
+  /** False until the first frame has looked for a figure under the touch. */
+  looked: boolean;
   /** Ripple events not yet sent: the touch-down and the lift each fire once. */
   touchPending: boolean;
   liftPending: boolean;
@@ -99,6 +124,10 @@ export class Fingers {
    * the solver is told (cells per second of the box's own time) is that much lower.
    */
   timeScale = 1;
+
+  /** The figure each finger slot has hold of this frame, or null. Read by the figures (RigidBodies). */
+  readonly grabs: (Grab | null)[] = Array.from({ length: MAX_FINGERS }, () => null);
+  private readonly grabTargets = Array.from({ length: MAX_FINGERS }, () => new THREE.Vector3());
 
   /** This frame's disturbances for the ripple layer, one entry per finger slot. */
   readonly ripples: RippleSource[] = Array.from({ length: MAX_FINGERS }, () => ({
@@ -133,6 +162,7 @@ export class Fingers {
       const target = this.solver.fingers[index];
       const ripple = this.ripples[index];
       ripple.strength = 0;
+      this.grabs[index] = null;
       if (!finger) {
         target.radius.value = 0;
         return;
@@ -163,7 +193,36 @@ export class Fingers {
         view.centre.z,
       );
       this.direction.copy(this.newBase).sub(view.camera).normalize();
+      if (!finger.looked) {
+        // Does the touch land on a figure? If on several, the one nearest the glass.
+        finger.looked = true;
+        let nearest = Infinity;
+        for (const obstacle of this.obstacles()) {
+          this.sideways.copy(obstacle.position).sub(this.newBase);
+          const along = this.sideways.dot(this.direction);
+          const off = Math.sqrt(Math.max(0, this.sideways.lengthSq() - along * along));
+          if (off < obstacle.radius * GRAB_WITHIN && along < nearest) {
+            nearest = along;
+            finger.grab = obstacle;
+            finger.grabAlong = along;
+          }
+        }
+      }
+      if (!held) finger.grab = null; // lifted: let go
+      if (finger.grab) {
+        // Holding a figure: the fingertip stays just past the figure's middle, wherever that is.
+        this.sideways.copy(finger.grab.position).sub(this.newBase);
+        const along = this.sideways.dot(this.direction);
+        finger.depth = THREE.MathUtils.clamp(along + GRAB_PAST, 0.2, Math.max(reach, 0.2));
+        finger.depth = Math.min(finger.depth, before + PLUNGE_SPEED * dt * 2);
+        finger.deepEnough = true;
+        this.grabs[index] = {
+          body: finger.grab,
+          target: this.grabTargets[index].copy(this.newBase).addScaledVector(this.direction, finger.grabAlong),
+        };
+      }
       for (const obstacle of this.obstacles()) {
+        if (obstacle === finger.grab) continue;
         this.sideways.copy(obstacle.position).sub(this.newBase);
         const along = this.sideways.dot(this.direction);
         const off = Math.sqrt(Math.max(0, this.sideways.lengthSq() - along * along));
@@ -210,7 +269,7 @@ export class Fingers {
         ripple.strength = RIPPLE_LIFT;
         finger.liftPending = false;
       } else if (held) {
-        ripple.strength = RIPPLE_DRAG * (finger.velocity.length() / MAX_DRAG_SPEED) * Math.min(dt * 60, 2);
+        ripple.strength = RIPPLE_DRAG * (finger.velocity.length() / MAX_DRAG_SPEED) * Math.min(dt * 60, 2) * (finger.grab ? GRAB_WAKE : 1);
       }
     });
   }
@@ -235,6 +294,9 @@ export class Fingers {
       startedAt: new THREE.Vector2(),
       age: 0,
       velocity: new THREE.Vector3(),
+      grab: null,
+      grabAlong: 0,
+      looked: false,
       touchPending: true,
       liftPending: false,
     };

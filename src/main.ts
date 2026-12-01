@@ -274,6 +274,7 @@ async function boot(): Promise<void> {
   const tilt = new Tilt(document.body);
   const hint = document.getElementById('hint') as HTMLElement;
   const fingers = new Fingers(canvas, solver, () => glassView, () => bodies.bodies);
+  bodies.grabs = fingers.grabs;
   let timeScale = TIME_SCALE;
   fingers.timeScale = timeScale;
   // The hint has done its job once anything has been touched, or after a while.
