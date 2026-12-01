@@ -37,6 +37,8 @@ export interface Body {
   readonly radius: number;
   /** False while the body is out of the tank (see setActive). */
   readonly active: boolean;
+  /** Share of the body's points that lie in water (0 to 1), as last measured. */
+  readonly inWater: number;
 }
 
 interface BodyState extends Body {

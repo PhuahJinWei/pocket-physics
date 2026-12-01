@@ -10,7 +10,7 @@ import { WaterRenderer, WALL_LOOKS, tiledWallMaterial } from './render/WaterRend
 import { SandRenderer } from './render/SandRenderer';
 import { RigidBodies, type BodyPlacement } from './sim/RigidBodies';
 import { loadCharacter, type CharacterId } from './characters/Character';
-import { makeRock } from './objects/Rock';
+import { makeRock, type RockForm, type RockStone } from './objects/Rock';
 
 // ---- tuning -------------------------------------------------------------------------------
 
@@ -53,10 +53,24 @@ const SHARPNESS = [2, 1.5, 1.25, 1];
 /** Below this many frames a second, for a couple of seconds running, the picture is made cheaper. */
 const SLOW_FPS = 48;
 const MAX_LONG_SIDE_CELLS = 100;
-// How full the container is with each material. Both squash under their own weight, so they
-// look like less than this. `?water=` and `?sand=` in the URL override them (0 leaves one out).
-const WATER_FILL = 0.36;
-const SAND_FILL = 0.2;
+/**
+ * The scenes, picked on the controls panel, with how full the container is with each material
+ * (both squash under their own weight, so they look like less than this). Changing scene
+ * starts the tank again, because the solver's buffers are sized once at start-up: a scene
+ * pays only for what is in it. A scene with one material has more of it than the mixed tank
+ * and still moves fewer particles, since the mixed tank's two together are the heaviest load.
+ * `?scene=` in the address picks one; `?water=` and `?sand=` override its amounts (0 leaves one out).
+ */
+const SCENES = {
+  mixed: { name: 'Water and sand', water: 0.36, sand: 0.2 },
+  sand: { name: 'Sand only', water: 0, sand: 0.5 },
+  water: { name: 'Water only', water: 0.54, sand: 0 },
+} as const;
+type SceneId = keyof typeof SCENES;
+const SCENE_IDS = Object.keys(SCENES) as SceneId[];
+/** Where the scene picked in this tab is kept (like THINGS_KEY). */
+const SCENE_KEY = 'pocket-tank-scene';
+const SCENE = pickScene();
 const GRAVITY_CELLS = 220; // strength of 1 g, in cells per second squared
 /**
  * How much faster than real time the box runs. Its gravity is far weaker than real gravity for
@@ -73,6 +87,13 @@ const DENT_FADE = 3;
 const SETTLE_SPEED = 3;
 /** How long (seconds of the box's own time) the box settles behind the loading screen before it starts. */
 const START_SETTLE = 5;
+/**
+ * When (seconds of the box's own time) the figures and rocks that start in the tank are dropped
+ * in, behind the loading screen. Not at once: sand starts as a loose block that packs down over
+ * the first second or two, and anything dropped into it then was swallowed (in a tank of sand
+ * alone, buried several cells deep). This leaves them time to land and come to rest.
+ */
+const THINGS_DROP_AT = 2.5;
 /** Test hook: scales the frame clock (0 freezes the box so a moment can be looked at). */
 const devClock = { speed: 1 };
 const fixedSpeed = Number(new URLSearchParams(location.search).get('speed')) || 0;
@@ -87,10 +108,21 @@ const CAMERA_FOV = 28; // degrees; smaller = flatter, larger = deeper-looking bo
 const CHARACTERS: CharacterId[] = ['chiikawa', 'hachiware', 'usagi'];
 const CHARACTER_NAMES: Record<CharacterId, string> = { chiikawa: 'Chiikawa', hachiware: 'Hachiware', usagi: 'Usagi' };
 /**
- * The rocks there can be, by size (about half the longest side, in cells). The first
- * ROCKS_AT_START are in at the start (`?rocks=` sets another number).
+ * The rocks there can be: size (about half the longest side, in cells), shape and kind of
+ * stone. The first ROCKS_AT_START are in at the start (`?rocks=` sets another number). Their
+ * exact shapes and markings come out different every time the page is opened (the same every
+ * time in dev mode, for testing).
  */
-const ROCK_SIZES = LITE ? [2.2, 1.6, 2.0, 1.4, 2.5, 1.8] : [2.6, 1.8, 2.2, 1.6, 3.0, 2.0];
+const ROCK_KINDS: readonly { size: number; form: RockForm; stone: RockStone }[] = [
+  { size: 2.6, form: 'pebble', stone: 'granite' },
+  { size: 1.8, form: 'pebble', stone: 'basalt' },
+  { size: 2.2, form: 'broken', stone: 'sandstone' },
+  { size: 1.6, form: 'pebble', stone: 'quartz' },
+  { size: 3.0, form: 'broken', stone: 'granite' },
+  { size: 2.0, form: 'flat', stone: 'basalt' },
+];
+/** Rocks are this much smaller in the lighter simulation (its cells are bigger). */
+const LITE_ROCK_SCALE = 0.85;
 const ROCKS_AT_START = 2;
 /** Where the choice of what is in the tank is kept, so that Start over (or any reload) keeps it. */
 const THINGS_KEY = 'pocket-tank-things';
@@ -157,8 +189,8 @@ async function boot(): Promise<void> {
     return value === null || value === '' || Number.isNaN(Number(value)) ? fallback : THREE.MathUtils.clamp(Number(value), 0, 0.9);
   };
   const perUnitFill = innerX * innerY * DEPTH_CELLS * 1.5; // particles for a completely full container
-  const particleCount = Math.round(perUnitFill * fill('water', WATER_FILL));
-  const sandCount = Math.round(perUnitFill * fill('sand', SAND_FILL));
+  const particleCount = Math.round(perUnitFill * fill('water', SCENES[SCENE].water));
+  const sandCount = Math.round(perUnitFill * fill('sand', SCENES[SCENE].sand));
 
   // ---- renderer ---------------------------------------------------------------------------
 
@@ -194,7 +226,8 @@ async function boot(): Promise<void> {
   const characters = query.get('characters') === '0'
     ? []
     : await Promise.all(CHARACTERS.map((id) => loadCharacter(id, CHARACTER_CELLS)));
-  const rocks = ROCK_SIZES.map((size, index) => makeRock(index + 1, size));
+  const rockSeed = DEV_MODE ? 1 : 1 + Math.floor(Math.random() * 1e6);
+  const rocks = ROCK_KINDS.map((kind, index) => makeRock(rockSeed + index, kind.size * (LITE ? LITE_ROCK_SCALE : 1), kind.form, kind.stone));
   const things = [...characters, ...rocks];
 
   // What is in the tank at the start: Chiikawa and two rocks, or what was chosen last time in
@@ -210,9 +243,9 @@ async function boot(): Promise<void> {
   );
   const charactersInCount = characterIn.filter(Boolean).length;
   let nextCharacter = 0;
-  const bodies = new RigidBodies(
-    things.map((thing) => thing.shape),
-    [
+  // Where each thing starts, high up; those in the tank are dropped from there once the
+  // contents have packed down (THINGS_DROP_AT). Until then every body is out of the tank.
+  const startPlaces: (BodyPlacement & { active: boolean })[] = [
       // Characters: spread across the width, high up, facing the glass; they drop into the water from there.
       ...characters.map((_, index) => {
         const slot = characterIn[index] ? nextCharacter++ : 0;
@@ -236,9 +269,13 @@ async function boot(): Promise<void> {
         quaternion: new THREE.Quaternion().setFromEuler(new THREE.Euler(index * 1.3, index * 2.1, index * 0.7)),
         active: index < rocksIn,
       })),
-    ],
+  ];
+  const bodies = new RigidBodies(
+    things.map((thing) => thing.shape),
+    startPlaces.map((place) => ({ ...place, active: false })),
     grid,
   );
+  let thingsDropped = false;
 
   const solver = new FluidSolver({ grid, particleCount, sandCount, bodyParticles: bodies.particleData });
   bodies.attach(solver);
@@ -386,7 +423,7 @@ async function boot(): Promise<void> {
 
   const rockBody = (rock: number): number => characters.length + rock;
   // The rocks in the tank, in the order they went in: "one fewer" takes out the newest.
-  const rocksInOrder = rocks.map((_, rock) => rock).filter((rock) => bodies.bodies[rockBody(rock)].active);
+  const rocksInOrder = rocks.map((_, rock) => rock).filter((rock) => startPlaces[rockBody(rock)].active);
   const saveThings = (): void => {
     sessionStorage.setItem(THINGS_KEY, JSON.stringify({
       characters: characters.filter((_, index) => bodies.bodies[index].active).map((character) => character.id),
@@ -411,9 +448,19 @@ async function boot(): Promise<void> {
     return { position, quaternion };
   };
   const controls = new Controls({
-    characters: characters.map((character, index) => ({ name: CHARACTER_NAMES[character.id], inTank: bodies.bodies[index].active })),
+    characters: characters.map((character, index) => ({ name: CHARACTER_NAMES[character.id], inTank: startPlaces[index].active })),
     rocks: rocksInOrder.length,
     maxRocks: rocks.length,
+    scenes: SCENE_IDS.map((id) => ({ id, name: SCENES[id].name })),
+    scene: SCENE,
+    onScene: (id) => {
+      saveThings();
+      sessionStorage.setItem(SCENE_KEY, id);
+      // (An address that names a scene would override the new choice, so it goes.)
+      const address = new URL(location.href);
+      address.searchParams.delete('scene');
+      location.replace(address);
+    },
     onCharacter: (index, inTank) => {
       bodies.setActive(index, inTank, inTank ? dropPlace(bodies.bodies[index].radius, true) : undefined);
       saveThings();
@@ -422,6 +469,7 @@ async function boot(): Promise<void> {
       if (change > 0) {
         const rock = rocks.findIndex((_, candidate) => !bodies.bodies[rockBody(candidate)].active);
         if (rock >= 0) {
+          rocks[rock].dry();
           bodies.setActive(rockBody(rock), true, dropPlace(bodies.bodies[rockBody(rock)].radius, false));
           rocksInOrder.push(rock);
         }
@@ -444,7 +492,7 @@ async function boot(): Promise<void> {
 
   const info = backend.device.adapterInfo;
   hud.set('gpu', [info?.vendor, info?.architecture].filter(Boolean).join(' ') || 'unknown');
-  hud.set('grid', `${grid.x} x ${grid.y} x ${grid.z}${LITE ? '  (lite)' : ''}`);
+  hud.set('grid', `${grid.x} x ${grid.y} x ${grid.z}${LITE ? '  (lite)' : ''}  scene ${SCENE}`);
   hud.set('particles', `${particleCount} water + ${sandCount} sand + ${bodies.particleData.length / FLOATS_PER_PARTICLE} body  (${Math.round(1 / STEP_SECONDS)} steps/s)`);
 
   const up = new THREE.Vector3();
@@ -480,7 +528,7 @@ async function boot(): Promise<void> {
       drawLens = () => lensContext.drawImage(canvas, x, y, width, height, 0, 0, lens.width, lens.height);
     };
 
-    (window as unknown as Record<string, unknown>).__tank = { renderer, solver, tilt, fingers, water, sand, scene, camera, bodies, characters, screens, controls, magnify, floatsPerParticle: FLOATS_PER_PARTICLE, clock: devClock };
+    (window as unknown as Record<string, unknown>).__tank = { renderer, solver, tilt, fingers, water, sand, scene, camera, bodies, characters, rocks, screens, controls, magnify, floatsPerParticle: FLOATS_PER_PARTICLE, clock: devClock };
   }
 
   // ---- keeping up --------------------------------------------------------------------------
@@ -568,11 +616,17 @@ async function boot(): Promise<void> {
     // cannot always fit the faster pace into each frame.)
     const settled = solver.stepCount * STEP_SECONDS >= START_SETTLE;
     const settleBoost = screens.loadingShown && !settled ? SETTLE_SPEED : 1;
+    if (!thingsDropped && solver.stepCount * STEP_SECONDS >= THINGS_DROP_AT) {
+      thingsDropped = true;
+      startPlaces.forEach((place, index) => {
+        if (place.active) bodies.setActive(index, true, place);
+      });
+    }
     if (screens.loadingShown && settled) {
       screens.hideLoading();
       reveal();
       controls.show();
-      if (asksForSensors && !sensorsAsked) screens.toast('Tap the screen to let the water follow your phone.', 0);
+      if (asksForSensors && !sensorsAsked) screens.toast(`Tap the screen to let the ${particleCount === 0 && sandCount > 0 ? 'sand' : 'water'} follow your phone.`, 0);
     }
 
     tilt.frameTurn = frameTurn;
@@ -589,6 +643,11 @@ async function boot(): Promise<void> {
       thing.object.position.copy(body.position);
       thing.object.quaternion.copy(body.quaternion);
       casters[index].position.value.copy(body.active ? body.position : FAR_AWAY);
+    });
+    // Rocks get wet in water and dry off slowly out of it.
+    rocks.forEach((rock, index) => {
+      const body = bodies.bodies[characters.length + index];
+      if (body.active) rock.update(body.inWater, dt);
     });
     if (tilt.gravity.lengthSq() > 1e-6) wallUp.value.copy(tilt.gravity).negate().normalize();
     // The sand's surface has to be worked out before the scene that contains it is drawn.
@@ -629,6 +688,12 @@ async function boot(): Promise<void> {
     hud.frame(dt);
     watchFrameRate(dt);
   });
+}
+
+/** The scene for this start: the address's, else the one picked last in this tab, else the mixed tank. */
+function pickScene(): SceneId {
+  const asked = new URLSearchParams(location.search).get('scene') ?? sessionStorage.getItem(SCENE_KEY);
+  return SCENE_IDS.find((id) => id === asked) ?? 'mixed';
 }
 
 /** What was in the tank last time in this tab (see THINGS_KEY), if anything was kept. */

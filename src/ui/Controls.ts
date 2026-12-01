@@ -9,7 +9,12 @@ export interface CharacterChoice {
   inTank: boolean;
 }
 
-export interface ControlsOptions {
+export interface SceneChoice<Id extends string> {
+  id: Id;
+  name: string;
+}
+
+export interface ControlsOptions<SceneId extends string = string> {
   characters: readonly CharacterChoice[];
   /** How many rocks are in the tank now, and the most there can be. */
   rocks: number;
@@ -19,9 +24,14 @@ export interface ControlsOptions {
   /** One more rock (+1) or one fewer (-1). */
   onRocks: (change: 1 | -1) => void;
   onRestart: () => void;
+  /** The scenes there are, and the one in the tank now. */
+  scenes: readonly SceneChoice<SceneId>[];
+  scene: SceneId;
+  /** Start again with another scene (the page reloads). */
+  onScene: (id: SceneId) => void;
 }
 
-export class Controls {
+export class Controls<SceneId extends string = string> {
   private readonly corner = byId('corner');
   private readonly panel = byId('panel');
   private readonly openButton = byId<HTMLButtonElement>('menu-button');
@@ -30,7 +40,24 @@ export class Controls {
   private readonly more = byId<HTMLButtonElement>('rocks-more');
   private rocks: number;
 
-  constructor(private readonly options: ControlsOptions) {
+  constructor(private readonly options: ControlsOptions<SceneId>) {
+    // The scene: one of a few, like radio buttons. Picking another starts the tank again.
+    const sceneChoices = byId('scene-choices');
+    for (const scene of options.scenes) {
+      const choice = document.createElement('button');
+      choice.type = 'button';
+      choice.className = 'chip pick';
+      choice.textContent = scene.name;
+      choice.setAttribute('role', 'radio');
+      choice.setAttribute('aria-checked', String(scene.id === options.scene));
+      choice.addEventListener('click', () => {
+        if (scene.id === options.scene) return;
+        for (const other of sceneChoices.children) other.setAttribute('aria-checked', String(other === choice));
+        options.onScene(scene.id);
+      });
+      sceneChoices.append(choice);
+    }
+
     const chips = byId('character-chips');
     options.characters.forEach((character, index) => {
       const chip = document.createElement('button');

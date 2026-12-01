@@ -221,6 +221,9 @@
       .chip::before { content: '+ '; opacity: 0.7; }
       .chip[aria-pressed='true'] { background: var(--ink); color: #0b2a2e; }
       .chip[aria-pressed='true']::before { content: '✓ '; opacity: 1; }
+      .chip.pick::before { content: none; }
+      .chip.pick[aria-checked='true'] { background: var(--ink); color: #0b2a2e; cursor: default; }
+      .group .note { margin: 8px 0 0; color: var(--ink-soft); font-size: 12.5px; line-height: 1.35; }
 
       .row { display: flex; align-items: center; justify-content: space-between; }
       .row h3 { margin: 0; }
@@ -332,6 +335,12 @@
         <button class="close" id="panel-close" type="button" aria-label="Close">×</button>
       </header>
 
+      <div class="group">
+        <h3 id="scene-title">Scene</h3>
+        <div class="chips" id="scene-choices" role="radiogroup" aria-labelledby="scene-title"></div>
+        <p class="note">Changing the scene fills the tank again.</p>
+      </div>
+
       <div class="group" id="characters-group">
         <h3>Characters</h3>
         <div class="chips" id="character-chips"></div>
@@ -357,8 +366,8 @@
           </li>
           <li>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="1.8" /><circle cx="12" cy="12" r="5.2" /><path d="M12 3a9 9 0 0 1 9 9" /><path d="M12 21a9 9 0 0 1-9-9" /></svg>
-            <span class="for-touch">Touch the glass to poke the water and sand</span>
-            <span class="for-mouse">Click the glass to poke the water and sand</span>
+            <span class="for-touch">Touch the glass to poke what's inside</span>
+            <span class="for-mouse">Click the glass to poke what's inside</span>
           </li>
           <li>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6.5" cy="16.5" r="3" /><path d="M9.4 14C12 9.6 15.4 7 20 6.6" /><path d="M16.6 4.6 20 6.6l-2 3.2" /></svg>
