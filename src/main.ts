@@ -6,7 +6,7 @@ import { Fingers, type GlassView } from './input/Fingers';
 import { DebugHud } from './ui/DebugHud';
 import { Screens } from './ui/Screens';
 import { Controls } from './ui/Controls';
-import { WaterRenderer, WALL_LOOKS, tiledWallMaterial } from './render/WaterRenderer';
+import { WaterRenderer, WALL_LOOKS, LIQUID_LOOKS, tiledWallMaterial } from './render/WaterRenderer';
 import { SandRenderer } from './render/SandRenderer';
 import { RigidBodies, type BodyPlacement } from './sim/RigidBodies';
 import { loadCharacter, type CharacterId } from './characters/Character';
@@ -62,10 +62,18 @@ const MAX_LONG_SIDE_CELLS = 100;
  * `?scene=` in the address picks one; `?water=` and `?sand=` override its amounts (0 leaves one out).
  */
 const SCENES = {
-  mixed: { name: 'Water and sand', water: 0.36, sand: 0.2 },
-  sand: { name: 'Sand only', water: 0, sand: 0.5 },
-  water: { name: 'Water only', water: 0.54, sand: 0 },
+  mixed: { name: 'Water and sand', water: 0.36, sand: 0.2, liquid: 'water' },
+  sand: { name: 'Sand only', water: 0, sand: 0.5, liquid: 'water' },
+  water: { name: 'Water only', water: 0.54, sand: 0, liquid: 'water' },
+  // (`water` is how much liquid; `liquid` says which one it is.)
+  honey: { name: 'Honey', water: 0.5, sand: 0, liquid: 'honey' },
 } as const;
+/**
+ * How honey moves, as settings of the solver's liquid (see FluidSolver.drag and cohesion). It
+ * creeps where water runs, holds together in one mass, and is still moved at speeds far below
+ * those at which water is left to lie.
+ */
+const HONEY = { viscosity: 2, drag: 14, shearDrag: 26, cohesion: 60, sleepSpeed: 0.15, wakeSpeed: 0.5 };
 type SceneId = keyof typeof SCENES;
 const SCENE_IDS = Object.keys(SCENES) as SceneId[];
 /** Where the scene picked in this tab is kept (like THINGS_KEY). */
@@ -277,8 +285,19 @@ async function boot(): Promise<void> {
   );
   let thingsDropped = false;
 
-  const solver = new FluidSolver({ grid, particleCount, sandCount, bodyParticles: bodies.particleData });
+  const solver = new FluidSolver({ grid, particleCount, sandCount, bodyParticles: bodies.particleData, thickLiquid: SCENES[SCENE].liquid === 'honey' });
   bodies.attach(solver);
+  const liquid = SCENES[SCENE].liquid;
+  if (liquid === 'honey') {
+    solver.viscosity.value = HONEY.viscosity;
+    solver.drag.value = HONEY.drag;
+    solver.shearDrag.value = HONEY.shearDrag;
+    solver.cohesion.value = HONEY.cohesion;
+    solver.sleepSpeed.value = HONEY.sleepSpeed;
+    solver.wakeSpeed.value = HONEY.wakeSpeed;
+    solver.sprays.value = 0;
+    bodies.thickLiquid = true;
+  }
   for (const thing of things) scene.add(thing.object);
   // `?view=balls` shows the raw particles instead of the water surface.
   const showBalls = query.get('view') === 'balls';
@@ -287,6 +306,7 @@ async function boot(): Promise<void> {
   const water = new WaterRenderer({
     particleBuffer: solver.particleBuffer,
     particleCount: solver.particleCount,
+    look: LIQUID_LOOKS[liquid],
     maxRippleSources: MAX_FINGERS,
     sandMask: sand ? (coord, distance) => sand.maskAt(coord, distance) : undefined,
     sandAhead: sand ? (coord, distance) => sand.aheadAt(coord, distance) : undefined,
@@ -626,7 +646,7 @@ async function boot(): Promise<void> {
       screens.hideLoading();
       reveal();
       controls.show();
-      if (asksForSensors && !sensorsAsked) screens.toast(`Tap the screen to let the ${particleCount === 0 && sandCount > 0 ? 'sand' : 'water'} follow your phone.`, 0);
+      if (asksForSensors && !sensorsAsked) screens.toast(`Tap the screen to let the ${particleCount === 0 && sandCount > 0 ? 'sand' : liquid} follow your phone.`, 0);
     }
 
     tilt.frameTurn = frameTurn;

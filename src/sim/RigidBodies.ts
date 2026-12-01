@@ -94,6 +94,8 @@ const SAND_FRICTION = 0.6;
 const FLOATING_SHARE = 0.4;
 /** How quickly water slows a fully submerged body's drift and spin (per second). */
 const WATER_DRAG = 2.2;
+/** The same for a thick liquid (honey): a body barely coasts in it, and sinks or rises slowly. */
+const THICK_DRAG = 14;
 const WATER_SPIN_DRAG = 4;
 /**
  * How quickly sand slows a body lying in it (per second, for a body wholly buried; in
@@ -192,6 +194,8 @@ export class RigidBodies {
   /** Which figure each finger has hold of, if any (the Fingers object's own list). */
   grabs: readonly ({ body: { position: THREE.Vector3 }; target: THREE.Vector3 } | null)[] = [];
   /** Things just let go of, with their throw (the Fingers object's own list; emptied here as they are taken up). */
+  /** True when the liquid in the tank is a thick one (honey): bodies are dragged far harder in it. */
+  thickLiquid = false;
   throws: { body: { position: THREE.Vector3 }; velocity: THREE.Vector3 }[] = [];
 
   private solver: FluidSolver | null = null;
@@ -533,7 +537,7 @@ export class RigidBodies {
     state.inWater = submerged;
     // (A held thing is only measured here: its motion is set by hold.)
     if (state.held) return;
-    state.velocity.multiplyScalar(Math.exp(-WATER_DRAG * submerged * seconds));
+    state.velocity.multiplyScalar(Math.exp(-(this.thickLiquid ? THICK_DRAG : WATER_DRAG) * submerged * seconds));
     state.angularVelocity.multiplyScalar(Math.exp(-WATER_SPIN_DRAG * submerged * seconds));
     // (How much of its weight the water carries. Something lighter than water is carried
     // altogether once enough of it is under; something heavier, a rock, only by the share that
