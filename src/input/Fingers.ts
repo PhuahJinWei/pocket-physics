@@ -228,6 +228,8 @@ export class Fingers {
         }
       }
       finger.clock += dt;
+      // (A thing taken out of the tank while held is simply let go of.)
+      if (finger.grab && !this.obstacles().includes(finger.grab)) finger.grab = null;
       if (!held && finger.grab) {
         // Lifted while holding something: throw it, at the speed the hold point had lately,
         // and take the finger out of the box at once. (Left to pull out slowly, the finger sat

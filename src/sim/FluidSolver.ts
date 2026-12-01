@@ -457,6 +457,9 @@ export class FluidSolver {
 
       const p2g1 = Fn(() => {
         const particle = particleBuffer.element(instanceIndex);
+        // (A body that is out of the tank for now, switched off with a gravity scale of -1, takes
+        // no part at all: see RigidBodies.setActive.)
+        if (solid) If(particle.get('gravityScale').lessThanEqual(0), () => { Return(); });
         const position = particle.get('position').toConst('position');
         const velocity = particle.get('velocity').toConst('velocity');
         const C = particle.get('C').toConst('C');
@@ -491,6 +494,9 @@ export class FluidSolver {
 
       const p2g2 = Fn(() => {
         const particle = particleBuffer.element(instanceIndex);
+        // (A body that is out of the tank for now, switched off with a gravity scale of -1, takes
+        // no part at all: see RigidBodies.setActive.)
+        if (solid) If(particle.get('gravityScale').lessThanEqual(0), () => { Return(); });
         const position = particle.get('position').toConst('position');
 
         const cellIndex = ivec3(position).sub(1).toConst('cellIndex');
@@ -554,6 +560,9 @@ export class FluidSolver {
 
       const g2p = Fn(() => {
         const particle = particleBuffer.element(instanceIndex);
+        // (A body that is out of the tank for now, switched off with a gravity scale of -1, takes
+        // no part at all: see RigidBodies.setActive.)
+        if (solid) If(particle.get('gravityScale').lessThanEqual(0), () => { Return(); });
         const position = particle.get('position').toVar('position');
         const velocity = vec3(0).toVar('velocity');
 

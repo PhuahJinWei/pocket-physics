@@ -4,9 +4,11 @@ import { FLOATS_PER_PARTICLE, FluidSolver, MAX_FINGERS, STEP_SECONDS, WALL } fro
 import { Tilt } from './input/Tilt';
 import { Fingers, type GlassView } from './input/Fingers';
 import { DebugHud } from './ui/DebugHud';
+import { Screens } from './ui/Screens';
+import { Controls } from './ui/Controls';
 import { WaterRenderer, WALL_LOOKS, tiledWallMaterial } from './render/WaterRenderer';
 import { SandRenderer } from './render/SandRenderer';
-import { RigidBodies } from './sim/RigidBodies';
+import { RigidBodies, type BodyPlacement } from './sim/RigidBodies';
 import { loadCharacter, type CharacterId } from './characters/Character';
 import { makeRock } from './objects/Rock';
 
@@ -64,7 +66,12 @@ const GRAVITY_CELLS = 220; // strength of 1 g, in cells per second squared
  */
 /** How fast (per second) finger marks in sand fade once pressed sand has let go. */
 const DENT_FADE = 3;
-/** How long (seconds) the box runs behind the "Tap to start" screen before it waits there. */
+/**
+ * Behind the loading screen the box runs this many times faster than real time while its
+ * contents settle (nobody is watching, and there is less to wait for).
+ */
+const SETTLE_SPEED = 3;
+/** How long (seconds of the box's own time) the box settles behind the loading screen before it starts. */
 const START_SETTLE = 5;
 /** Test hook: scales the frame clock (0 freezes the box so a moment can be looked at). */
 const devClock = { speed: 1 };
@@ -73,12 +80,22 @@ const TIME_SCALE = fixedSpeed ? Math.min(3, Math.max(0.5, fixedSpeed)) : 1;
 /** What the clock drops to on a device that cannot keep up at full speed (see "keeping up"). */
 const SLOWER_TIME_SCALE = 1;
 const CAMERA_FOV = 28; // degrees; smaller = flatter, larger = deeper-looking box
-/** The figures in the box: Chiikawa on its own. (`?characters=all` brings in all three.) */
-const CHARACTERS: CharacterId[] = new URLSearchParams(location.search).get('characters') === 'all'
-  ? ['chiikawa', 'hachiware', 'usagi']
-  : ['chiikawa'];
-/** The rocks' sizes (about half the longest side, in cells), one entry per rock. */
-const ROCKS = LITE ? [2.2, 1.6] : [2.6, 1.8];
+/**
+ * Every character there can be in the tank, with its name on the controls. Chiikawa is in at
+ * the start (`?characters=all` puts all three in, `?characters=0` leaves them out altogether).
+ */
+const CHARACTERS: CharacterId[] = ['chiikawa', 'hachiware', 'usagi'];
+const CHARACTER_NAMES: Record<CharacterId, string> = { chiikawa: 'Chiikawa', hachiware: 'Hachiware', usagi: 'Usagi' };
+/**
+ * The rocks there can be, by size (about half the longest side, in cells). The first
+ * ROCKS_AT_START are in at the start (`?rocks=` sets another number).
+ */
+const ROCK_SIZES = LITE ? [2.2, 1.6, 2.0, 1.4, 2.5, 1.8] : [2.6, 1.8, 2.2, 1.6, 3.0, 2.0];
+const ROCKS_AT_START = 2;
+/** Where the choice of what is in the tank is kept, so that Start over (or any reload) keeps it. */
+const THINGS_KEY = 'pocket-tank-things';
+/** Something out of the tank casts its wall shadow here, out of sight. */
+const FAR_AWAY = new THREE.Vector3(1e5, 1e5, 1e5);
 const CHARACTER_CELLS = LITE ? 6.4 : 8; // grid cells per model unit: the characters are about 0.8 units wide
 
 // -------------------------------------------------------------------------------------------
@@ -111,6 +128,7 @@ function viewSize(): ViewSize {
 function fatal(message: string): void {
   (document.getElementById('fatal-text') as HTMLElement).textContent = message;
   (document.getElementById('fatal') as HTMLElement).hidden = false;
+  (document.getElementById('loading') as HTMLElement).hidden = true;
 }
 
 async function boot(): Promise<void> {
@@ -170,37 +188,53 @@ async function boot(): Promise<void> {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0b0d10);
 
-  // The characters: loaded first, because their physics points go into the solver's buffers.
-  // `?characters=0` leaves them out.
+  // Everything solid: the characters and the rocks. All of them are made now, in or out of the
+  // tank, because every body that may ever be in the tank has its points in the solver's
+  // buffers from the start; the controls switch them in and out (see RigidBodies.setActive).
   const characters = query.get('characters') === '0'
     ? []
     : await Promise.all(CHARACTERS.map((id) => loadCharacter(id, CHARACTER_CELLS)));
-  // Rocks: a few stones of different sizes to pick up and drop. `?rocks=0` leaves them out,
-  // `?rocks=6` asks for six.
-  const rockCount = query.get('rocks') === null ? ROCKS.length : THREE.MathUtils.clamp(Math.round(Number(query.get('rocks')) || 0), 0, 8);
-  const rocks = Array.from({ length: rockCount }, (_, index) => makeRock(index + 1, ROCKS[index % ROCKS.length]));
-  // Everything solid, figures first: each has a physics shape and something to draw.
+  const rocks = ROCK_SIZES.map((size, index) => makeRock(index + 1, size));
   const things = [...characters, ...rocks];
+
+  // What is in the tank at the start: Chiikawa and two rocks, or what was chosen last time in
+  // this tab (kept for Start over).
+  const saved = readThings();
+  const characterIn = characters.map((character) => (query.get('characters') === 'all'
+    ? true
+    : saved ? saved.characters.includes(character.id) : character.id === 'chiikawa'));
+  const rocksIn = THREE.MathUtils.clamp(
+    query.get('rocks') !== null ? Math.round(Number(query.get('rocks')) || 0) : saved ? saved.rocks : ROCKS_AT_START,
+    0,
+    rocks.length,
+  );
+  const charactersInCount = characterIn.filter(Boolean).length;
+  let nextCharacter = 0;
   const bodies = new RigidBodies(
     things.map((thing) => thing.shape),
     [
-      // Figures: spread across the width, high up, facing the glass; they drop into the water from there.
-      ...characters.map((_, index) => ({
-        position: new THREE.Vector3(
-          WALL + (innerX * (index + 1)) / (characters.length + 1),
-          WALL + innerY * 0.8,
-          WALL + DEPTH_CELLS * 0.5,
-        ),
-        quaternion: new THREE.Quaternion(),
-      })),
-      // Rocks: in the gaps between and beside the figures, a little lower, each turned differently.
+      // Characters: spread across the width, high up, facing the glass; they drop into the water from there.
+      ...characters.map((_, index) => {
+        const slot = characterIn[index] ? nextCharacter++ : 0;
+        return {
+          position: new THREE.Vector3(
+            WALL + (innerX * (slot + 1)) / (charactersInCount + 1),
+            WALL + innerY * 0.8,
+            WALL + DEPTH_CELLS * 0.5,
+          ),
+          quaternion: new THREE.Quaternion(),
+          active: characterIn[index],
+        };
+      }),
+      // Rocks: in the gaps between and beside the characters, a little lower, each turned differently.
       ...rocks.map((_, index) => ({
         position: new THREE.Vector3(
-          WALL + (innerX * (index + 0.5)) / Math.max(1, rocks.length),
+          WALL + (innerX * (Math.min(index, Math.max(rocksIn - 1, 0)) + 0.5)) / Math.max(1, rocksIn),
           WALL + innerY * 0.62,
           WALL + DEPTH_CELLS * (0.35 + 0.3 * ((index * 0.618) % 1)),
         ),
         quaternion: new THREE.Quaternion().setFromEuler(new THREE.Euler(index * 1.3, index * 2.1, index * 0.7)),
+        active: index < rocksIn,
       })),
     ],
     grid,
@@ -295,18 +329,13 @@ async function boot(): Promise<void> {
 
   layout();
   window.addEventListener('resize', layout);
-  // The contents start as neat blocks and take a moment to fall into place; keep that out of sight.
+  // The contents start as neat blocks and take a moment to fall into place; keep that out of
+  // sight. (Behind the start card the picture waits until they have settled: see the loop.)
   canvas.style.opacity = '0';
   const reveal = (): void => {
     canvas.style.transition = 'opacity 0.5s';
     canvas.style.opacity = '1';
   };
-  // (Behind "Tap to start" the picture waits until the contents have settled and stopped, so
-  // nothing is seen dropping into place there.)
-  setTimeout(() => {
-    const waiting = !(document.getElementById('start') as HTMLElement).hidden;
-    setTimeout(reveal, waiting ? START_SETTLE * 1000 - 1200 : 0);
-  }, 1700);
 
   // The container is built to the shape of the screen it started on. If the screen itself
   // becomes a different shape (a foldable opened or closed, a window dragged to a new shape),
@@ -326,28 +355,87 @@ async function boot(): Promise<void> {
   // ---- input ------------------------------------------------------------------------------
 
   const tilt = new Tilt(document.body);
-  const hint = document.getElementById('hint') as HTMLElement;
-  const fingers = new Fingers(canvas, solver, () => glassView, () => bodies.bodies);
+  const fingers = new Fingers(canvas, solver, () => glassView, () => bodies.bodies.filter((body) => body.active));
   bodies.grabs = fingers.grabs;
   bodies.throws = fingers.throws;
   let timeScale = TIME_SCALE;
   fingers.timeScale = timeScale;
-  // The hint has done its job once anything has been touched, or after a while.
-  const dropHint = (): void => hint.classList.add('gone');
-  window.addEventListener('pointerdown', dropHint, { once: true });
-  window.addEventListener('keydown', dropHint, { once: true });
-  setTimeout(dropHint, 8000);
+  const screens = new Screens(isHandheld);
 
-  const start = document.getElementById('start') as HTMLElement;
-  if (tilt.needsPermission && isHandheld) {
-    start.hidden = false;
-    (document.getElementById('start-button') as HTMLElement).addEventListener('click', async () => {
-      // The permission request has to be the first thing in the tap handler.
-      const result = await tilt.enableSensors();
-      start.hidden = true;
-      if (result !== 'granted') hud.notice(`Motion sensors ${result}. Using the on-screen joystick instead.`);
-    });
+  // On iOS the page may only ask for the motion sensors from a tap, so the first tap anywhere
+  // asks (a note says so once the tank is showing). Until then the dial tilts the tank.
+  const asksForSensors = tilt.needsPermission && isHandheld;
+  let sensorsAsked = false;
+  if (asksForSensors) {
+    const ask = (): void => {
+      if (sensorsAsked) return;
+      sensorsAsked = true;
+      window.removeEventListener('pointerup', ask);
+      window.removeEventListener('touchend', ask);
+      screens.hideToast();
+      // (The request has to be made right inside the tap, before anything is waited for.)
+      void tilt.enableSensors().then((result) => {
+        if (result !== 'granted') screens.toast('Motion sensors are off, so use the dial to tilt the tank.');
+      });
+    };
+    window.addEventListener('pointerup', ask);
+    window.addEventListener('touchend', ask);
   }
+
+  // ---- what is in the tank: the controls panel ---------------------------------------------
+
+  const rockBody = (rock: number): number => characters.length + rock;
+  // The rocks in the tank, in the order they went in: "one fewer" takes out the newest.
+  const rocksInOrder = rocks.map((_, rock) => rock).filter((rock) => bodies.bodies[rockBody(rock)].active);
+  const saveThings = (): void => {
+    sessionStorage.setItem(THINGS_KEY, JSON.stringify({
+      characters: characters.filter((_, index) => bodies.bodies[index].active).map((character) => character.id),
+      rocks: rocksInOrder.length,
+    }));
+  };
+  // Something put into the tank drops in from the top (against gravity), somewhere across it.
+  const dropPlace = (radius: number, upright: boolean): BodyPlacement => {
+    const up = tilt.gravity.clone().negate();
+    if (up.lengthSq() < 1e-6) up.set(0, 1, 0);
+    up.normalize();
+    const low = new THREE.Vector3().setScalar(WALL + radius + 0.5);
+    const high = grid.clone().subScalar(WALL + radius + 0.5).max(low);
+    const position = new THREE.Vector3(
+      THREE.MathUtils.lerp(low.x, high.x, Math.random()),
+      THREE.MathUtils.lerp(low.y, high.y, Math.random()),
+      THREE.MathUtils.lerp(low.z, high.z, Math.random()),
+    ).addScaledVector(up, 1000).clamp(low, high);
+    const quaternion = upright
+      ? new THREE.Quaternion()
+      : new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.random() * 6.3, Math.random() * 6.3, Math.random() * 6.3));
+    return { position, quaternion };
+  };
+  const controls = new Controls({
+    characters: characters.map((character, index) => ({ name: CHARACTER_NAMES[character.id], inTank: bodies.bodies[index].active })),
+    rocks: rocksInOrder.length,
+    maxRocks: rocks.length,
+    onCharacter: (index, inTank) => {
+      bodies.setActive(index, inTank, inTank ? dropPlace(bodies.bodies[index].radius, true) : undefined);
+      saveThings();
+    },
+    onRocks: (change) => {
+      if (change > 0) {
+        const rock = rocks.findIndex((_, candidate) => !bodies.bodies[rockBody(candidate)].active);
+        if (rock >= 0) {
+          bodies.setActive(rockBody(rock), true, dropPlace(bodies.bodies[rockBody(rock)].radius, false));
+          rocksInOrder.push(rock);
+        }
+      } else {
+        const rock = rocksInOrder.pop();
+        if (rock !== undefined) bodies.setActive(rockBody(rock), false);
+      }
+      saveThings();
+    },
+    onRestart: () => {
+      saveThings();
+      location.reload();
+    },
+  });
 
   // ---- go ---------------------------------------------------------------------------------
 
@@ -392,7 +480,7 @@ async function boot(): Promise<void> {
       drawLens = () => lensContext.drawImage(canvas, x, y, width, height, 0, 0, lens.width, lens.height);
     };
 
-    (window as unknown as Record<string, unknown>).__tank = { renderer, solver, tilt, fingers, water, sand, scene, camera, bodies, characters, magnify, floatsPerParticle: FLOATS_PER_PARTICLE, clock: devClock };
+    (window as unknown as Record<string, unknown>).__tank = { renderer, solver, tilt, fingers, water, sand, scene, camera, bodies, characters, screens, controls, magnify, floatsPerParticle: FLOATS_PER_PARTICLE, clock: devClock };
   }
 
   // ---- keeping up --------------------------------------------------------------------------
@@ -407,7 +495,9 @@ async function boot(): Promise<void> {
   let settleFrames = 180; // ignore start-up, and the moment after each change
   let slowSpells = 0;
   const watchFrameRate = (dt: number): void => {
-    if (fixedSharpness || dt <= 0 || dt > 0.1 || document.hidden) return; // paused or in the background: not a measurement
+    // (Paused, in the background, or behind the loading screen, where the box is settling at
+    // several times its normal speed: none of that is a measurement.)
+    if (fixedSharpness || dt <= 0 || dt > 0.1 || document.hidden || screens.loadingShown) return;
     if (settleFrames > 0) {
       settleFrames--;
       return;
@@ -444,7 +534,6 @@ async function boot(): Promise<void> {
     }
   };
 
-  let ranSeconds = 0;
   const presses = Array.from({ length: MAX_FINGERS }, () => ({ position: new THREE.Vector2(), previous: new THREE.Vector2(), radius: 0, reach: 0 }));
   const timer = new THREE.Timer();
   timer.connect(document);
@@ -474,10 +563,17 @@ async function boot(): Promise<void> {
   renderer.setAnimationLoop(() => {
     timer.update();
     let dt = timer.getDelta() * devClock.speed; // (devClock: tests freeze the picture to look at it)
-    // Behind "Tap to start" the box lets its contents settle, then waits: nothing should be
-    // going on in there before the person has started it.
-    ranSeconds += dt;
-    if (!start.hidden && ranSeconds > START_SETTLE) dt = 0;
+    // Behind the loading screen the box lets its contents settle, quickly, and then starts by
+    // itself. (Settled means that much of the box's time has really been run: a slow device
+    // cannot always fit the faster pace into each frame.)
+    const settled = solver.stepCount * STEP_SECONDS >= START_SETTLE;
+    const settleBoost = screens.loadingShown && !settled ? SETTLE_SPEED : 1;
+    if (screens.loadingShown && settled) {
+      screens.hideLoading();
+      reveal();
+      controls.show();
+      if (asksForSensors && !sensorsAsked) screens.toast('Tap the screen to let the water follow your phone.', 0);
+    }
 
     tilt.frameTurn = frameTurn;
     tilt.update(dt);
@@ -485,12 +581,14 @@ async function boot(): Promise<void> {
     solver.gravity.value.copy(tilt.gravity).multiplyScalar(GRAVITY_CELLS);
     bodies.hold(dt * timeScale);
     bodies.beforeStep();
-    solver.step(renderer, dt * timeScale);
+    solver.step(renderer, dt * timeScale * settleBoost);
     bodies.afterStep(renderer);
     things.forEach((thing, index) => {
-      thing.object.position.copy(bodies.bodies[index].position);
-      thing.object.quaternion.copy(bodies.bodies[index].quaternion);
-      casters[index].position.value.copy(bodies.bodies[index].position);
+      const body = bodies.bodies[index];
+      thing.object.visible = body.active;
+      thing.object.position.copy(body.position);
+      thing.object.quaternion.copy(body.quaternion);
+      casters[index].position.value.copy(body.active ? body.position : FAR_AWAY);
     });
     if (tilt.gravity.lengthSq() > 1e-6) wallUp.value.copy(tilt.gravity).negate().normalize();
     // The sand's surface has to be worked out before the scene that contains it is drawn.
@@ -525,7 +623,6 @@ async function boot(): Promise<void> {
       water.render(renderer, scene, camera, dt, fingers.ripples);
     }
 
-    if (tilt.source === 'sensor') hint.hidden = true;
     const g = tilt.gravity;
     hud.set('down', `${g.x.toFixed(2)} ${g.y.toFixed(2)} ${g.z.toFixed(2)}  (${tilt.source})`);
     drawLens?.();
@@ -534,6 +631,19 @@ async function boot(): Promise<void> {
   });
 }
 
+/** What was in the tank last time in this tab (see THINGS_KEY), if anything was kept. */
+function readThings(): { characters: string[]; rocks: number } | null {
+  try {
+    const kept = JSON.parse(sessionStorage.getItem(THINGS_KEY) ?? 'null');
+    if (kept && Array.isArray(kept.characters) && typeof kept.rocks === 'number') return kept;
+  } catch {
+    // Unreadable: start as new.
+  }
+  return null;
+}
+
 boot().catch((error: unknown) => {
-  hud.error(error instanceof Error ? `${error.message}\n${error.stack ?? ''}` : String(error));
+  // (Visitors get the message; the full trace is for dev mode.)
+  const detail = error instanceof Error && DEV_MODE ? `\n${error.stack ?? ''}` : '';
+  hud.error(error instanceof Error ? `${error.message}${detail}` : String(error));
 });

@@ -24,6 +24,8 @@ export interface BodyShape {
 export interface BodyPlacement {
   position: THREE.Vector3;
   quaternion: THREE.Quaternion;
+  /** False for a body that starts out of the tank (see setActive). True if left out. */
+  active?: boolean;
 }
 
 export interface Body {
@@ -33,11 +35,18 @@ export interface Body {
   readonly angularVelocity: THREE.Vector3;
   /** Radius of a ball with the body's volume, in cells: how close another body (or a finger) may come. */
   readonly radius: number;
+  /** False while the body is out of the tank (see setActive). */
+  readonly active: boolean;
 }
 
 interface BodyState extends Body {
   first: number; // index of its first particle
   count: number;
+  active: boolean;
+  /** Its points' own gravity scales (written as -1 while it is out of the tank). */
+  gravityScales: Float32Array;
+  /** Just put into the tank: what the GPU holds for it is from before, and is not read back until it has been written. */
+  placed: boolean;
   rest: Float32Array;
   /** Inverse of the inertia tensor in the body's own frame (unit particle masses). */
   inertiaInverse: THREE.Matrix3;
@@ -236,6 +245,9 @@ export class RigidBodies {
         velocity: new THREE.Vector3(),
         angularVelocity: new THREE.Vector3(),
         turnsToFace: shape.turnsToFace ?? true,
+        active: placements[index].active ?? true,
+        gravityScales: shape.gravityScales,
+        placed: false,
         inSand: 0,
         afloat: false,
         sinceContact: 1,
@@ -284,7 +296,7 @@ export class RigidBodies {
     for (const grab of this.grabs) {
       if (!grab) continue;
       const state = this.states.find((candidate) => candidate === grab.body);
-      if (!state) continue;
+      if (!state || !state.active) continue;
       state.held = true;
       state.atRest = false;
       state.stillFor = 0;
@@ -304,6 +316,29 @@ export class RigidBodies {
     }
   }
 
+  /**
+   * Puts a body into the tank, at `place` and still, or takes it out. A body out of the tank
+   * keeps its particles, switched off: the solver skips them and nothing else sees it. (The
+   * solver's buffers are a fixed size, set when the page starts, so every body that may ever
+   * be in the tank is made then, and these switch them in and out.)
+   */
+  setActive(index: number, active: boolean, place?: BodyPlacement): void {
+    const state = this.states[index];
+    if (!state || state.active === active) return;
+    state.active = active;
+    state.held = false;
+    state.atRest = false;
+    state.stillFor = 0;
+    state.velocity.set(0, 0, 0);
+    state.angularVelocity.set(0, 0, 0);
+    if (active && place) {
+      state.position.copy(place.position);
+      state.quaternion.copy(place.quaternion);
+      this.keepInside(state);
+    }
+    state.placed = active;
+  }
+
   /** Call before the solver steps: snaps the bodies back into shape using the latest readback. */
   beforeStep(): void {
     const solver = this.solver;
@@ -319,6 +354,8 @@ export class RigidBodies {
     this.fittedStep = this.freshStep;
 
     for (const state of this.states) {
+      // (Out of the tank, or only just put in: nothing to read back yet.)
+      if (!state.active || state.placed) continue;
       // (A held thing goes where hold puts it: what the solver did to it is not read back.)
       if (!state.held) this.fit(state, this.fresh);
       this.touch(state, this.fresh, covered, solver.gravity.value as THREE.Vector3);
@@ -328,10 +365,13 @@ export class RigidBodies {
     this.followFingers(solver, covered);
     this.throwLetGo();
     for (const state of this.states) {
-      this.settle(state, covered, solver.gravity.value as THREE.Vector3);
-      if (!state.held) this.advance(state, elapsed);
-      this.keepInside(state);
+      if (state.active) {
+        this.settle(state, covered, solver.gravity.value as THREE.Vector3);
+        if (!state.held && !state.placed) this.advance(state, elapsed);
+        this.keepInside(state);
+      }
       this.writeBody(state, target);
+      state.placed = false;
     }
 
     attribute.needsUpdate = true;
@@ -567,6 +607,7 @@ export class RigidBodies {
     for (let a = 0; a < states.length; a++) {
       for (let b = a + 1; b < states.length; b++) {
         const A = states[a], B = states[b];
+        if (!A.active || !B.active) continue;
         between.copy(B.position).sub(A.position);
         const distance = between.length();
         const overlap = A.radius + B.radius - distance;
@@ -605,7 +646,7 @@ export class RigidBodies {
       const axis = this.dv.copy(tip).sub(base);
       const lengthSq = Math.max(axis.lengthSq(), 1e-4);
       for (const state of this.states) {
-        if (state === holding) continue; // carried, not pushed (see carry)
+        if (!state.active || state === holding) continue; // (held ones are carried, not pushed: see hold)
         const along = THREE.MathUtils.clamp(offset.copy(state.position).sub(base).dot(axis) / lengthSq, 0, 1);
         offset.copy(state.position).sub(base).addScaledVector(axis, -along); // from the finger to the body
         const gap = offset.length() - radius - state.radius;
@@ -638,7 +679,7 @@ export class RigidBodies {
   private throwLetGo(): void {
     for (const thrown of this.throws) {
       const state = this.states.find((candidate) => candidate === thrown.body);
-      if (!state) continue;
+      if (!state || !state.active) continue;
       // (Something buried in sand comes out of it slower.)
       const ease = THREE.MathUtils.lerp(1, GRAB_IN_SAND, THREE.MathUtils.smoothstep(state.inSand, SAND_HOLDS[0], SAND_HOLDS[1]));
       state.velocity.copy(thrown.velocity).multiplyScalar(ease).clampLength(0, THROW_FASTEST);
@@ -744,6 +785,8 @@ export class RigidBodies {
       target[o + O_POSITION] = cx + p.x;
       target[o + O_POSITION + 1] = cy + p.y;
       target[o + O_POSITION + 2] = cz + p.z;
+      // (A body out of the tank is switched off: the solver skips points with no gravity.)
+      target[o + O_GRAVITY] = state.active ? state.gravityScales[i] : -1;
 
       // Velocity of a point on a spinning body: v + omega x r.
       target[o + O_VELOCITY] = vx + (wy * p.z - wz * p.y);

@@ -8,21 +8,37 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="theme-color" content="#0b0d10" />
+    <meta name="theme-color" content="#0b1e22" />
     <style>
+      :root {
+        --ink: #e9f5f4;
+        --ink-soft: rgba(233, 245, 244, 0.72);
+        --accent: #8fd6d2;
+        --glass: rgba(10, 32, 36, 0.66);
+        --glass-edge: rgba(170, 230, 228, 0.16);
+        --rounded: ui-rounded, 'SF Pro Rounded', 'Nunito', 'Varela Round', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      }
+
       html, body {
         margin: 0;
         height: 100%;
         overflow: hidden;
         background: #0b1e22; /* the colour of the tub, so loading does not flash a different colour */
-        color: #e8eef5;
-        font: 14px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+        color: var(--ink);
+        font: 15px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
         touch-action: none;
         overscroll-behavior: none;
         -webkit-user-select: none;
         user-select: none;
         -webkit-touch-callout: none;
+        -webkit-tap-highlight-color: transparent;
       }
+
+      /* Words that differ between a touch screen and a mouse (Screens sets the class). */
+      body.touch .for-mouse, body.mouse .for-touch { display: none; }
+
+      button { font: inherit; color: inherit; }
+      button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
       /* Centred, and counter-rotated by main.ts if iOS rotates the page. */
       #view {
@@ -32,6 +48,8 @@
         display: block;
         transform: translate(-50%, -50%);
       }
+
+      /* ---- development readout (?dev=1) ------------------------------------------------- */
 
       .hud {
         position: fixed;
@@ -54,80 +72,313 @@
         color: #ffe3e3;
       }
 
+      /* ---- loading: until the tank has filled and settled, then it fades away by itself ---- */
+
+      .loading {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-content: center;
+        gap: 8px;
+        text-align: center;
+        transition: opacity 0.5s;
+      }
+      .loading.gone { opacity: 0; pointer-events: none; }
+      .loading[hidden] { display: none; }
+      .loading h1 {
+        margin: 0;
+        font: 700 30px/1.1 var(--rounded);
+        letter-spacing: 0.01em;
+      }
+      .loading p { margin: 0; color: var(--ink-soft); font-size: 14px; }
+      .dots i { font-style: normal; animation: dot 1.2s infinite; }
+      .dots i:nth-child(2) { animation-delay: 0.2s; }
+      .dots i:nth-child(3) { animation-delay: 0.4s; }
+
+      /* ---- the tilt dial (desktop, or a phone without motion sensors) -------------------- */
+
       .joystick {
         position: fixed;
-        right: calc(20px + env(safe-area-inset-right));
-        bottom: calc(20px + env(safe-area-inset-bottom));
-        width: clamp(72px, 22vmin, 120px);
-        height: clamp(72px, 22vmin, 120px);
+        right: calc(18px + env(safe-area-inset-right));
+        bottom: calc(18px + env(safe-area-inset-bottom));
+        width: clamp(72px, 18vmin, 104px);
+        height: clamp(72px, 18vmin, 104px);
         border-radius: 50%;
-        border: 1px solid rgba(255, 255, 255, 0.35);
-        background: rgba(0, 0, 0, 0.3);
+        border: 1px solid var(--glass-edge);
+        background:
+          radial-gradient(circle, transparent 54%, rgba(170, 230, 228, 0.10) 55%, transparent 57%),
+          var(--glass);
+        -webkit-backdrop-filter: blur(8px);
+        backdrop-filter: blur(8px);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
         cursor: grab;
         /* Out of the way until it is wanted. */
-        opacity: 0.45;
+        opacity: 0.55;
         transition: opacity 0.25s;
       }
       .joystick:hover, .joystick:active { opacity: 1; }
+      .joystick:active { cursor: grabbing; }
       .joystick-knob {
         position: absolute;
-        width: 34%;
-        height: 34%;
+        width: 32%;
+        height: 32%;
         border-radius: 50%;
-        background: rgba(255, 255, 255, 0.85);
+        background: var(--ink);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
         transform: translate(-50%, -50%);
         pointer-events: none;
       }
-      .hint {
-        position: fixed;
-        right: calc(20px + env(safe-area-inset-right));
-        bottom: calc(28px + clamp(72px, 22vmin, 120px) + env(safe-area-inset-bottom));
-        width: clamp(72px, 22vmin, 120px);
-        margin: 0;
-        font-size: 11px;
-        text-align: center;
-        opacity: 0.6;
-        pointer-events: none;
-        transition: opacity 0.6s;
-      }
-      .hint.gone { opacity: 0; }
 
-      .overlay {
+      /* ---- the button in the corner, and the panel it opens ------------------------------ */
+
+      .corner {
+        position: fixed;
+        top: calc(12px + env(safe-area-inset-top));
+        right: calc(12px + env(safe-area-inset-right));
+      }
+      .corner[hidden] { display: none; }
+      .round {
+        display: grid;
+        place-items: center;
+        width: 42px;
+        height: 42px;
+        padding: 0;
+        border-radius: 50%;
+        border: 1px solid var(--glass-edge);
+        background: var(--glass);
+        -webkit-backdrop-filter: blur(8px);
+        backdrop-filter: blur(8px);
+        cursor: pointer;
+      }
+      .corner .round { opacity: 0.75; transition: opacity 0.2s; }
+      .corner .round:hover, .corner .round[aria-expanded='true'] { opacity: 1; }
+      .round svg {
+        width: 20px;
+        height: 20px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+
+      .panel {
+        position: fixed;
+        top: calc(64px + env(safe-area-inset-top));
+        right: calc(12px + env(safe-area-inset-right));
+        width: min(280px, calc(100vw - 24px));
+        max-height: calc(100vh - 88px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+        overflow-y: auto;
+        box-sizing: border-box;
+        padding: 14px 16px 16px;
+        border-radius: 22px;
+        border: 1px solid var(--glass-edge);
+        background: var(--glass);
+        -webkit-backdrop-filter: blur(14px);
+        backdrop-filter: blur(14px);
+        box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+        animation: drop-in 0.2s ease-out;
+        touch-action: pan-y;
+      }
+      .panel[hidden] { display: none; }
+      .panel header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .panel h2 { margin: 0; font: 700 18px/1.2 var(--rounded); }
+      .panel .close {
+        width: 32px;
+        height: 32px;
+        padding: 0;
+        border: 0;
+        border-radius: 50%;
+        background: transparent;
+        font-size: 22px;
+        line-height: 1;
+        cursor: pointer;
+        opacity: 0.7;
+      }
+      .group { margin-top: 16px; }
+      .group[hidden] { display: none; }
+      .group h3 {
+        margin: 0 0 9px;
+        color: var(--ink-soft);
+        font: 600 11.5px/1 system-ui, -apple-system, 'Segoe UI', sans-serif;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+      .chip {
+        padding: 9px 14px;
+        border-radius: 999px;
+        border: 1px solid var(--glass-edge);
+        background: rgba(255, 255, 255, 0.06);
+        font: 600 14px/1 var(--rounded);
+        cursor: pointer;
+        transition: background 0.15s, color 0.15s;
+      }
+      .chip::before { content: '+ '; opacity: 0.7; }
+      .chip[aria-pressed='true'] { background: var(--ink); color: #0b2a2e; }
+      .chip[aria-pressed='true']::before { content: '✓ '; opacity: 1; }
+
+      .row { display: flex; align-items: center; justify-content: space-between; }
+      .row h3 { margin: 0; }
+      .stepper { display: flex; align-items: center; gap: 6px; }
+      .stepper .round { width: 36px; height: 36px; font: 700 20px/1 var(--rounded); }
+      .stepper .round:disabled { opacity: 0.3; cursor: default; }
+      .stepper output { min-width: 26px; text-align: center; font: 700 17px/1 var(--rounded); }
+
+      .howto {
+        display: grid;
+        gap: 9px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        font-size: 13.5px;
+        line-height: 1.35;
+      }
+      .howto li { display: grid; grid-template-columns: 24px 1fr; align-items: center; gap: 8px; }
+      .howto svg {
+        width: 22px;
+        height: 22px;
+        fill: none;
+        stroke: var(--accent);
+        stroke-width: 1.7;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .keys { margin: 8px 0 0; color: var(--ink-soft); font-size: 12px; }
+
+      .wide {
+        width: 100%;
+        margin-top: 16px;
+        padding: 11px 14px;
+        border-radius: 999px;
+        border: 1px solid var(--glass-edge);
+        background: rgba(255, 255, 255, 0.06);
+        font: 600 14px/1 var(--rounded);
+        cursor: pointer;
+      }
+
+      /* ---- short messages ----------------------------------------------------------------- */
+
+      .toast {
+        position: fixed;
+        left: 50%;
+        bottom: calc(24px + env(safe-area-inset-bottom));
+        max-width: min(320px, calc(100vw - 40px));
+        margin: 0;
+        padding: 11px 16px;
+        transform: translateX(-50%);
+        border-radius: 16px;
+        border: 1px solid var(--glass-edge);
+        background: rgba(10, 32, 36, 0.88);
+        font-size: 13.5px;
+        text-align: center;
+        pointer-events: none;
+        animation: fade-in 0.3s ease-out;
+      }
+      .toast[hidden] { display: none; }
+
+      /* ---- when the tank cannot run at all ------------------------------------------------ */
+
+      .layer {
         position: fixed;
         inset: 0;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 14px;
-        padding: 24px;
+        display: grid;
+        place-items: center;
+        padding: 20px;
+      }
+      .layer[hidden] { display: none; }
+      .card {
+        width: min(340px, 100%);
+        box-sizing: border-box;
+        padding: 28px 24px;
+        border-radius: 26px;
+        border: 1px solid var(--glass-edge);
+        background: var(--glass);
         text-align: center;
-        background: rgba(11, 13, 16, 0.86);
       }
-      .overlay[hidden] { display: none; }
-      .overlay button {
-        padding: 14px 28px;
-        border: 0;
-        border-radius: 999px;
-        background: #e8eef5;
-        color: #0b0d10;
-        font: inherit;
-        font-weight: 600;
+      .card h1 { margin: 0 0 8px; font: 700 28px/1.1 var(--rounded); }
+      .card p { margin: 0; color: var(--ink-soft); }
+
+      @keyframes fade-in { from { opacity: 0; } }
+      @keyframes drop-in { from { opacity: 0; transform: translateY(-6px); } }
+      @keyframes dot { 0%, 60%, 100% { opacity: 0.25; } 30% { opacity: 1; } }
+      @media (prefers-reduced-motion: reduce) {
+        .panel, .toast, .dots i { animation: none; }
+        .loading { transition: none; }
       }
-      .overlay p { margin: 0; max-width: 34ch; opacity: 0.8; }
     </style>
   </head>
   <body>
     <canvas id="view"></canvas>
-    <p class="hint" id="hint">Drag to tilt · arrows / WASD · Q E to turn · R reset</p>
 
-    <div class="overlay" id="start" hidden>
-      <button id="start-button" type="button">Tap to start</button>
-      <p>Uses the motion sensors so the water follows how you hold the phone.</p>
+    <div class="loading" id="loading" role="status">
+      <h1>Pocket Tank</h1>
+      <p>Filling the tank<span class="dots" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span></p>
     </div>
 
-    <div class="overlay" id="fatal" hidden>
-      <p id="fatal-text"></p>
+    <nav class="corner" id="corner" hidden>
+      <button class="round" id="menu-button" type="button" aria-expanded="false" aria-controls="panel" aria-label="What's in the tank" title="What's in the tank">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9" /><path d="M17 7h3" /><circle cx="15" cy="7" r="2" /><path d="M4 17h3" /><path d="M11 17h9" /><circle cx="9" cy="17" r="2" /></svg>
+      </button>
+    </nav>
+
+    <section class="panel" id="panel" hidden aria-label="What's in the tank">
+      <header>
+        <h2>In the tank</h2>
+        <button class="close" id="panel-close" type="button" aria-label="Close">×</button>
+      </header>
+
+      <div class="group" id="characters-group">
+        <h3>Characters</h3>
+        <div class="chips" id="character-chips"></div>
+      </div>
+
+      <div class="group row">
+        <h3>Rocks</h3>
+        <div class="stepper">
+          <button class="round" id="rocks-fewer" type="button" aria-label="One rock fewer">−</button>
+          <output id="rocks-count" aria-live="polite">0</output>
+          <button class="round" id="rocks-more" type="button" aria-label="One more rock">+</button>
+        </div>
+      </div>
+
+      <div class="group">
+        <h3>How to play</h3>
+        <ul class="howto">
+          <li>
+            <svg class="for-touch" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3.5" width="9" height="16" rx="2.4" transform="rotate(-16 12.5 11.5)" /><path d="M3.5 9.5a8.5 8.5 0 0 1 2.6-4.3" /><path d="M21 14.5a8.5 8.5 0 0 1-2.8 4.4" /></svg>
+            <svg class="for-mouse" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><circle cx="14.6" cy="14.6" r="2.6" /></svg>
+            <span class="for-touch">Tilt your phone to pour</span>
+            <span class="for-mouse">Drag the dial, or use the arrow keys, to tilt</span>
+          </li>
+          <li>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="1.8" /><circle cx="12" cy="12" r="5.2" /><path d="M12 3a9 9 0 0 1 9 9" /><path d="M12 21a9 9 0 0 1-9-9" /></svg>
+            <span class="for-touch">Touch the glass to poke the water and sand</span>
+            <span class="for-mouse">Click the glass to poke the water and sand</span>
+          </li>
+          <li>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6.5" cy="16.5" r="3" /><path d="M9.4 14C12 9.6 15.4 7 20 6.6" /><path d="M16.6 4.6 20 6.6l-2 3.2" /></svg>
+            <span class="for-touch">Hold a character or a rock to carry it, and flick to throw</span>
+            <span class="for-mouse">Drag a character or a rock to carry it, and let go mid-swing to throw</span>
+          </li>
+        </ul>
+        <p class="keys for-mouse">Arrows / WASD tilt · Q E turn · R straighten up</p>
+      </div>
+
+      <button class="wide" id="restart-button" type="button">Start over</button>
+    </section>
+
+    <p class="toast" id="toast" role="status" hidden></p>
+
+    <div class="layer" id="fatal" hidden>
+      <section class="card" role="alertdialog" aria-labelledby="fatal-title">
+        <h1 id="fatal-title">Pocket Tank</h1>
+        <p id="fatal-text"></p>
+      </section>
     </div>
 
     <script type="module" src="/src/main.ts"></script>
