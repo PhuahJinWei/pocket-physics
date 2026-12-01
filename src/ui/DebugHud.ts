@@ -14,8 +14,10 @@ export class DebugHud {
   constructor(parent: HTMLElement) {
     this.statsEl = document.createElement('pre');
     this.statsEl.className = 'hud';
-    // The readout is for development and for diagnosing a phone: add `?hud=1` to the address.
-    this.statsEl.hidden = new URLSearchParams(location.search).get('hud') !== '1';
+    // The readout is for development and for diagnosing a phone: add `?dev=1` to the address
+    // (or `?hud=1` for the readout alone).
+    const query = new URLSearchParams(location.search);
+    this.statsEl.hidden = query.get('hud') !== '1' && query.get('dev') !== '1';
     this.errorEl = document.createElement('pre');
     this.errorEl.className = 'hud hud-error';
     this.errorEl.hidden = true;

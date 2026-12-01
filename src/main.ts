@@ -4,7 +4,7 @@ import { FLOATS_PER_PARTICLE, FluidSolver, MAX_FINGERS, STEP_SECONDS, WALL } fro
 import { Tilt } from './input/Tilt';
 import { Fingers, type GlassView } from './input/Fingers';
 import { DebugHud } from './ui/DebugHud';
-import { WaterRenderer, tiledWallMaterial } from './render/WaterRenderer';
+import { WaterRenderer, WALL_LOOKS, tiledWallMaterial } from './render/WaterRenderer';
 import { SandRenderer } from './render/SandRenderer';
 import { RigidBodies } from './sim/RigidBodies';
 import { loadCharacter, type CharacterId } from './characters/Character';
@@ -15,11 +15,37 @@ import { makeRock } from './objects/Rock';
 // A device that cannot keep up even at the lowest picture sharpness is restarted once in a
 // lighter form: a coarser grid with about half the particles (see the frame-rate watch below).
 // `?lite=1` or `?lite=0` in the address forces it either way.
+/**
+ * Dev mode: `?dev=1` in the address. One switch for everything used to test the box: the
+ * readout, the plain white tiles (on which nothing hides), and the `__tank` handle that tests
+ * drive the page through. Without it a visitor gets the finished look and none of that.
+ * (The single-purpose switches, `?thin=0`, `?water=0` and the rest, work in either mode.)
+ */
+const DEV_MODE = new URLSearchParams(location.search).get('dev') === '1';
+/** The walls' finish for visitors (a name from WALL_LOOKS); dev mode uses white. `?wall=` overrides both. */
+const WALL_LOOK = 'teal';
 const LITE_KEY = 'pocket-tank-lite';
 const forcedLite = new URLSearchParams(location.search).get('lite');
 const LITE = forcedLite !== null ? forcedLite === '1' : sessionStorage.getItem(LITE_KEY) === '1';
-const SHORT_SIDE_CELLS = LITE ? 32 : 40; // grid cells across the short edge of the screen (plus walls)
-const DEPTH_CELLS = LITE ? 13 : 16; // how deep the container is behind the glass (plus walls)
+/**
+ * The lighter simulation is chosen at once, before anything is shown, if the full one takes
+ * longer than this many milliseconds of graphics time per frame on this device (`?slow=` sets
+ * another figure, to try it). The simulation is about half of every frame and drawing less
+ * sharply does not make it any quicker, so a device that is slow at it would otherwise stutter
+ * through every sharpness step before reaching the one change that helps. 9 ms is a little
+ * over half of the 16.7 ms a frame has at 60 a second.
+ */
+const SIM_TOO_SLOW_MS = Number(new URLSearchParams(location.search).get('slow')) || 9;
+/**
+ * A phone-sized screen (in either orientation). The box there has fewer cells across, so that
+ * everything in it, the figure, the rocks and every ripple, is drawn larger: across a phone's
+ * width, the full count made the contents look tiny. (It also has fewer particles to move.)
+ */
+const SMALL_SCREEN = Math.min(window.innerWidth, window.innerHeight) < 600;
+/** Grid cells across the short edge of the screen (plus walls). */
+const SHORT_SIDE_CELLS = SMALL_SCREEN ? (LITE ? 24 : 28) : (LITE ? 32 : 40);
+/** How deep the container is behind the glass (plus walls). Kept in step with the width, so the box does not look like a deep shaft. */
+const DEPTH_CELLS = SMALL_SCREEN ? (LITE ? 10 : 12) : (LITE ? 13 : 16);
 /** Picture sharpness steps (pixels drawn per screen point), tried from the top down. */
 const SHARPNESS = [2, 1.5, 1.25, 1];
 /** Below this many frames a second, for a couple of seconds running, the picture is made cheaper. */
@@ -47,9 +73,12 @@ const TIME_SCALE = fixedSpeed ? Math.min(3, Math.max(0.5, fixedSpeed)) : 1;
 /** What the clock drops to on a device that cannot keep up at full speed (see "keeping up"). */
 const SLOWER_TIME_SCALE = 1;
 const CAMERA_FOV = 28; // degrees; smaller = flatter, larger = deeper-looking box
-const CHARACTERS: CharacterId[] = ['chiikawa', 'hachiware', 'usagi'];
+/** The figures in the box: Chiikawa on its own. (`?characters=all` brings in all three.) */
+const CHARACTERS: CharacterId[] = new URLSearchParams(location.search).get('characters') === 'all'
+  ? ['chiikawa', 'hachiware', 'usagi']
+  : ['chiikawa'];
 /** The rocks' sizes (about half the longest side, in cells), one entry per rock. */
-const ROCKS = LITE ? [2.2, 1.6, 2.6] : [2.4, 1.6, 3.0, 2.0];
+const ROCKS = LITE ? [2.2, 1.6] : [2.6, 1.8];
 const CHARACTER_CELLS = LITE ? 6.4 : 8; // grid cells per model unit: the characters are about 0.8 units wide
 
 // -------------------------------------------------------------------------------------------
@@ -191,6 +220,7 @@ async function boot(): Promise<void> {
     sandMask: sand ? (coord, distance) => sand.maskAt(coord, distance) : undefined,
     sandAhead: sand ? (coord, distance) => sand.aheadAt(coord, distance) : undefined,
   });
+  scene.add(water.spray);
   water.boxMin.value.set(WALL, WALL, WALL);
   water.boxMax.value.copy(grid).subScalar(WALL);
 
@@ -203,6 +233,9 @@ async function boot(): Promise<void> {
   // The inside of the container. Only inner faces are drawn, so the face towards the
   // viewer (the glass) is see-through.
   const wallUp = uniform(new THREE.Vector3(0, 1, 0));
+  const wallLook = WALL_LOOKS[query.get('wall') ?? ''] ?? WALL_LOOKS[DEV_MODE ? 'white' : WALL_LOOK];
+  // (The page behind the canvas takes the same colour, so loading and resizing do not flash.)
+  document.body.style.background = wallLook.page;
   const casters = things.map((thing) => ({
     position: uniform(new THREE.Vector3()),
     radius: Math.cbrt((3 * thing.shape.points.length) / 3 / (4 * Math.PI * 1.5)),
@@ -214,6 +247,7 @@ async function boot(): Promise<void> {
       half: new THREE.Vector3(innerX / 2, innerY / 2, DEPTH_CELLS / 2),
       up: wallUp,
       casters,
+      look: wallLook,
     }),
   );
   box.position.copy(grid).multiplyScalar(0.5);
@@ -333,7 +367,7 @@ async function boot(): Promise<void> {
   // Development only: lets the browser console inspect the running simulation, and `magnify`
   // shows part of the picture enlarged pixel for pixel, for checking fine detail.
   let drawLens: (() => void) | null = null;
-  if (import.meta.env.DEV) {
+  if (import.meta.env.DEV || DEV_MODE) {
     const lens = document.createElement('canvas');
     lens.style.cssText = 'position:fixed;left:0;top:0;z-index:10;image-rendering:pixelated;display:none';
     document.body.appendChild(lens);
@@ -358,7 +392,7 @@ async function boot(): Promise<void> {
       drawLens = () => lensContext.drawImage(canvas, x, y, width, height, 0, 0, lens.width, lens.height);
     };
 
-    (window as unknown as Record<string, unknown>).__tank = { renderer, solver, tilt, fingers, water, bodies, characters, magnify, floatsPerParticle: FLOATS_PER_PARTICLE, clock: devClock };
+    (window as unknown as Record<string, unknown>).__tank = { renderer, solver, tilt, fingers, water, sand, scene, camera, bodies, characters, magnify, floatsPerParticle: FLOATS_PER_PARTICLE, clock: devClock };
   }
 
   // ---- keeping up --------------------------------------------------------------------------
@@ -415,6 +449,28 @@ async function boot(): Promise<void> {
   const timer = new THREE.Timer();
   timer.connect(document);
 
+  // ---- is this device quick enough for the full simulation? ---------------------------------
+  // Timed here, behind "Tap to start": a few frames' worth of simulation steps, and how long
+  // the graphics chip takes to finish them. (The best of three goes, after a warm-up, so one
+  // hiccup does not decide it; and not at all in a background tab, which is slowed on purpose.)
+  if (!LITE && forcedLite === null && !document.hidden) {
+    const device = backend.device;
+    const timeFrames = async (frames: number): Promise<number> => {
+      const began = performance.now();
+      for (let i = 0; i < frames; i++) solver.step(renderer, 2 * STEP_SECONDS);
+      await device.queue.onSubmittedWorkDone();
+      return (performance.now() - began) / frames;
+    };
+    await timeFrames(4);
+    const perFrame = Math.min(await timeFrames(10), await timeFrames(10), await timeFrames(10));
+    hud.set('sim', `${perFrame.toFixed(1)} ms a frame (lighter above ${SIM_TOO_SLOW_MS})`);
+    if (perFrame > SIM_TOO_SLOW_MS && !document.hidden) {
+      sessionStorage.setItem(LITE_KEY, '1');
+      location.reload();
+      return;
+    }
+  }
+
   renderer.setAnimationLoop(() => {
     timer.update();
     let dt = timer.getDelta() * devClock.speed; // (devClock: tests freeze the picture to look at it)
@@ -427,6 +483,7 @@ async function boot(): Promise<void> {
     tilt.update(dt);
     fingers.update(dt);
     solver.gravity.value.copy(tilt.gravity).multiplyScalar(GRAVITY_CELLS);
+    bodies.hold(dt * timeScale);
     bodies.beforeStep();
     solver.step(renderer, dt * timeScale);
     bodies.afterStep(renderer);

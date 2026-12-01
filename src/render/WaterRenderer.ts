@@ -241,7 +241,12 @@ export class WaterRenderer {
 
   private readonly depthMesh: THREE.Mesh;
   private readonly thicknessMesh: THREE.Mesh;
-  private readonly sprayMesh: THREE.Mesh;
+  /**
+   * The loose drops. Add this to the scene: it is drawn with it, after everything solid, in the
+   * same pass. (It used to get a pass of its own over the finished scene. On a phone every
+   * extra full-size pass means loading and storing the whole picture once more.)
+   */
+  readonly spray: THREE.Mesh;
   private readonly blurPasses: { material: THREE.NodeMaterial; target: THREE.RenderTarget }[];
   private readonly surfaceMaterial: THREE.NodeMaterial;
   private readonly compositeMaterial: THREE.NodeMaterial;
@@ -448,10 +453,11 @@ export class WaterRenderer {
     sprayMaterial.transparent = true;
     sprayMaterial.depthTest = true;
     sprayMaterial.depthWrite = false;
-    this.sprayMesh = new THREE.Mesh(geometry, sprayMaterial);
-    (this.sprayMesh as N).count = Math.max(source.particleCount, 1);
-    this.sprayMesh.visible = source.particleCount > 0;
-    this.sprayMesh.frustumCulled = false;
+    this.spray = new THREE.Mesh(geometry, sprayMaterial);
+    (this.spray as N).count = Math.max(source.particleCount, 1);
+    this.spray.visible = source.particleCount > 0;
+    this.spray.frustumCulled = false;
+    this.spray.renderOrder = 10; // after everything else in the scene
 
     // ---- depth smoothing -----------------------------------------------------------------
 
@@ -496,13 +502,9 @@ export class WaterRenderer {
     dt: number,
     rippleSources: readonly RippleSource[],
   ): void {
+    // (The scene includes the loose drops: see `spray`.)
     renderer.setRenderTarget(this.sceneTarget);
     renderer.render(scene, camera);
-    // Loose drops go on top of the scene, at full sharpness.
-    const autoClear = renderer.autoClear;
-    renderer.autoClear = false;
-    renderer.render(this.sprayMesh, camera);
-    renderer.autoClear = autoClear;
 
     renderer.setRenderTarget(this.depthTarget);
     renderer.render(this.depthMesh, camera);
@@ -651,7 +653,11 @@ export class WaterRenderer {
         const enough = float(1).toVar();
         const bead = float(0).toVar();
         const edgeOut = vec2(0, 1).toVar();
-        if (THIN_ON) {
+        // (All of this is for thin water only, and it is the costliest part of the picture:
+        // eight more readings of the thickness. A body of water, most of what is on screen
+        // most of the time, is told apart by one reading and skips the rest.)
+        const here = texture(thicknessTexture, coord).r.toVar();
+        If(here.lessThan(THIN_BELOW[1]).and(float(THIN_ON ? 1 : 0).greaterThan(0.5)), () => {
           const reach = vec2(float(LENS_REACH).div(this.aspect), LENS_REACH);
           const tR = texture(thicknessTexture, coord.add(vec2(reach.x, 0))).r.toVar();
           const tL = texture(thicknessTexture, coord.sub(vec2(reach.x, 0))).r.toVar();
@@ -660,7 +666,7 @@ export class WaterRenderer {
           const fall = vec2(tL.sub(tR), tD.sub(tU)).div(tL.add(tR).add(tU).add(tD).mul(0.25).add(LENS_FLOOR)).mul(LENS_STEEPNESS);
           lensXY.assign(fall.mul(min(float(LENS_STEEPEST).div(max(length(fall), 0.0001)), 1.0)));
           // (The most water anywhere close by: the very edge of a deep pool is not thin water.)
-          const tC = texture(thicknessTexture, coord).r.toVar();
+          const tC = here;
           const wide = reach.mul(THIN_LOOKS);
           const further = max(
             max(texture(thicknessTexture, coord.add(vec2(wide.x, 0))).r, texture(thicknessTexture, coord.sub(vec2(wide.x, 0))).r),
@@ -676,7 +682,7 @@ export class WaterRenderer {
           enough.assign(mix(1.0, clamp(inside.mul(THIN_EDGE_SHARP).add(0.5), 0, 1), thin));
           bead.assign(float(1).sub(smoothstep(0.0, BEAD_WIDE, inside)).mul(thin));
           edgeOut.assign(downhill.div(steep));
-        }
+        });
         const lensShare = float(1).sub(awayFromRim).mul(thin).toVar();
         const shapeXY = mix(slopeXY, lensXY, lensShare);
         const normal = normalize(vec3(shapeXY, sqrt(max(float(1).sub(dot(shapeXY, shapeXY)), 0.0001)))).toVar();
@@ -777,6 +783,40 @@ export class WaterRenderer {
   }
 }
 
+/** How the inside of the container is finished: the colour of its tiles and of the lines between them. */
+export interface WallLook {
+  tile: [number, number, number];
+  grout: [number, number, number];
+  /** The colour the page shows while loading, to match. */
+  page: string;
+  /** How strongly the lines show, 0 to 1 (1 if left out). */
+  lines?: number;
+  /** Size of a tile, in cells (4 if left out). Larger tiles read less like a swimming pool. */
+  tileSize?: number;
+  /**
+   * How the wall's colour changes towards the corners and edges of the box: below 1 darker
+   * (as if less light reached them), above 1 lighter (as if their edges caught the light).
+   * 0.72 if left out. On a dark wall lighter edges are what keep the box looking like a box.
+   */
+  corner?: number;
+}
+
+/**
+ * The two finishes (`?wall=` in the address picks one by name).
+ *
+ * `teal` is what visitors see: a deep blue-green with large tiles and faint lines in nearly
+ * the wall's own colour (enough for the water to bend, not enough to look like a swimming
+ * pool), whose edges catch the light so the box keeps its shape. Bright things, the figure,
+ * the sand, and the rims, glints and spray of the water, stand out most against it.
+ *
+ * `white` is the testing finish, for dev mode: nothing hides on it, so any stray tint or mark
+ * shows. (Clear water reads poorly on it, its highlights being white on white.)
+ */
+export const WALL_LOOKS: Record<string, WallLook> = {
+  teal: { tile: [0.022, 0.065, 0.078], grout: [0.05, 0.12, 0.135], page: '#0b1e22', lines: 0.5, tileSize: 8, corner: 1.6 },
+  white: { tile: [0.90, 0.92, 0.93], grout: [0.62, 0.65, 0.68], page: '#d9dde2' },
+};
+
 export interface WallOptions {
   /** Centre and half-size of the inside of the box, in cells. */
   centre: THREE.Vector3;
@@ -785,6 +825,8 @@ export interface WallOptions {
   up: N;
   /** Things that cast a soft shadow on the walls: centre (uniform vec3) and radius in cells. */
   casters: { position: N; radius: number }[];
+  /** The finish (see WALL_LOOKS). White if left out. */
+  look?: WallLook;
 }
 
 /** Tile size in cells. */
@@ -799,28 +841,31 @@ export function tiledWallMaterial(options: WallOptions): THREE.MeshStandardNodeM
   const material = new THREE.MeshStandardNodeMaterial({ roughness: 0.55, side: THREE.BackSide });
   const centre = uniform(options.centre);
   const half = uniform(options.half);
+  const look = options.look ?? WALL_LOOKS.white;
 
   material.colorNode = Fn(() => {
     const world: N = positionWorld;
     const normal: N = normalWorld;
 
-    // Grout: thin darker lines every TILE cells, on the two axes that lie in this wall.
-    const cell = fract(world.div(TILE));
-    const edge = min(cell, float(1).sub(cell)).mul(TILE); // cells to the nearest tile line, per axis
+    // Grout: thin darker lines every tile, on the two axes that lie in this wall.
+    const size = look.tileSize ?? TILE;
+    const cell = fract(world.div(size));
+    const edge = min(cell, float(1).sub(cell)).mul(size); // cells to the nearest tile line, per axis
     const inWall = float(1).sub(abs(normal)); // 1 on the axes lying in the wall, 0 on the one through it
     const toLine = min(min(mix(float(10), edge.x, inWall.x), mix(float(10), edge.y, inWall.y)), mix(float(10), edge.z, inWall.z));
-    const grout = float(1).sub(smoothstep(0.06, 0.16, toLine));
-    // Each tile a touch different, as fired tiles are.
-    const tileId = floor3(world.add(normal.mul(0.05)).div(TILE));
+    const grout = float(1).sub(smoothstep(0.06, 0.16, toLine)).mul(look.lines ?? 1);
+    // Each tile a touch different, as fired tiles are (in proportion to its colour, so a dark
+    // tile is not speckled by the same amount as a white one).
+    const tileId = floor3(world.add(normal.mul(0.05)).div(size));
     const vary = fract(sin3(tileId).mul(43758.5453)).mul(0.05).sub(0.025);
-    const tile = vec3(0.90, 0.92, 0.93).add(vary);
-    const base = mix(tile, vec3(0.62, 0.65, 0.68), grout);
+    const tile = vec3(...look.tile).mul(float(1).add(vary.mul(2)));
+    const base = mix(tile, vec3(...look.grout), grout);
 
     // Corners and edges are shaded: distance to the nearest other wall, along this wall.
     const fromCentre = abs(world.sub(centre));
     const toWall = half.sub(fromCentre); // per axis; about 0 on the axis through this wall
     const nearest = min(min(mix(float(100), toWall.x, inWall.x), mix(float(100), toWall.y, inWall.y)), mix(float(100), toWall.z, inWall.z));
-    const corner = mix(0.72, 1.0, smoothstep(0.0, 6.0, nearest));
+    const corner = mix(look.corner ?? 0.72, 1.0, smoothstep(0.0, 6.0, nearest));
 
     // A soft shadow below each figure, fading as the figure lifts away from the wall.
     let shade: N = float(1);

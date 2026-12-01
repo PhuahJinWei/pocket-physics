@@ -247,10 +247,10 @@ export class Fingers {
         return;
       }
       if (finger.grab) {
-        // Holding a figure: the fingertip stays just past the figure's middle, wherever that is.
-        this.sideways.copy(finger.grab.position).sub(this.newBase);
-        const along = this.sideways.dot(this.direction);
-        finger.depth = THREE.MathUtils.clamp(along + GRAB_PAST, 0.2, Math.max(reach, 0.2));
+        // Holding a figure: the fingertip stays just past where the figure is held. (At a fixed
+        // depth: following the figure's own depth, it moved in and out as the figure did, and
+        // a fingertip moving in lifts the water and sand around it.)
+        finger.depth = THREE.MathUtils.clamp(finger.grabAlong + GRAB_PAST, 0.2, Math.max(reach, 0.2));
         finger.depth = Math.min(finger.depth, before + PLUNGE_SPEED * dt * 2);
         finger.deepEnough = true;
         this.grabs[index] = {

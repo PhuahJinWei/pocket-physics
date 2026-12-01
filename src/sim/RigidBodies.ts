@@ -60,6 +60,10 @@ interface BodyState extends Body {
   restDown: THREE.Vector3;
   /** True if a finger touched it this frame. */
   touched: boolean;
+  /** True while a finger has hold of it (see hold). */
+  held: boolean;
+  /** Share of the body's points that lie in water (0 to 1), as last measured. */
+  inWater: number;
 }
 
 /** Keep particles this far inside the walls, so a body never rests with particles pinned on them. */
@@ -144,19 +148,18 @@ const FINGER_RECENTRE = 8;
 /** How springy a knock between two bodies is: 0 = they stop dead against each other, 1 = full bounce. */
 const BODY_BOUNCE = 0.2;
 /**
- * A figure a finger has hold of heads for the finger at this rate (per second of the gap), no
- * faster than GRAB_FASTEST cells per second, and takes up that speed at GRAB_GRIP per second.
- * In sand all three are cut (to GRAB_IN_SAND at the most, for a figure well buried): the figure
- * lags behind the finger, which is what makes dragging it through sand feel like work.
+ * A thing a finger has hold of closes this share of the gap to the finger every second (as a
+ * rate: 30 closes about 40% of it in a frame), and moves no faster than HOLD_FASTEST cells a
+ * second. Water cuts both to HOLD_IN_WATER of that, and sand to GRAB_IN_SAND (for a thing well
+ * buried): the thing lags behind the finger, which is what makes dragging it through water,
+ * and more so through sand, feel like work.
  */
-const GRAB_PULL = 30;
-const GRAB_FASTEST = 200;
-const GRAB_GRIP = 45;
+const HOLD_FOLLOW = 30;
+const HOLD_FASTEST = 200;
+const HOLD_IN_WATER = 0.7;
+const GRAB_IN_SAND = 0.45;
 /** The fastest a thing can be thrown, in cells per second. */
 const THROW_FASTEST = 260;
-const GRAB_IN_SAND = 0.45;
-/** How quickly a held figure stops spinning (per second). */
-const GRAB_STEADIES = 8;
 
 const O_POSITION = 0;
 /** Written by the solver for body points: how much sand, and how much water, surrounds the point (0 to 1). */
@@ -242,6 +245,8 @@ export class RigidBodies {
         restQuaternion: new THREE.Quaternion(),
         restDown: new THREE.Vector3(),
         touched: false,
+        held: false,
+        inWater: 0,
       };
       this.states.push(state);
 
@@ -261,6 +266,44 @@ export class RigidBodies {
     this.readback = new THREE.ReadbackBuffer(this.particleData.byteLength);
   }
 
+  /**
+   * Call every frame, before beforeStep: moves each thing a finger has hold of towards that
+   * finger. A held thing is moved here and only here; what the solver does to it is ignored
+   * until it is let go, so it cannot be knocked about while held.
+   *
+   * (It used to be pushed towards the finger, moved by the solver, and read back the next frame
+   * to be pushed again. Pressed against something it could not get into, such as the sand bed,
+   * the push and the solver's push back took turns every frame, and the held thing shook up
+   * and down. Placed directly, it follows the finger on a smooth path and ploughs through
+   * whatever is in the way, as a thing held in a hand does.)
+   *
+   * @param seconds Time passed, in the box's own time.
+   */
+  hold(seconds: number): void {
+    for (const state of this.states) state.held = false;
+    for (const grab of this.grabs) {
+      if (!grab) continue;
+      const state = this.states.find((candidate) => candidate === grab.body);
+      if (!state) continue;
+      state.held = true;
+      state.atRest = false;
+      state.stillFor = 0;
+      if (seconds <= 0) continue;
+
+      const sand = THREE.MathUtils.lerp(1, GRAB_IN_SAND, THREE.MathUtils.smoothstep(state.inSand, SAND_HOLDS[0], SAND_HOLDS[1]));
+      const water = THREE.MathUtils.lerp(1, HOLD_IN_WATER, THREE.MathUtils.clamp(state.inWater, 0, 1));
+      const resist = sand * water;
+      const share = 1 - Math.exp(-HOLD_FOLLOW * resist * seconds);
+      const step = this.dv.copy(grab.target).sub(state.position).multiplyScalar(share).clampLength(0, HOLD_FASTEST * resist * seconds);
+      state.position.add(step);
+      // (Its speed is what it moved, so the water and sand it pushes through are pushed at that
+      // speed. It does not turn while held.)
+      state.velocity.copy(step).divideScalar(seconds);
+      state.angularVelocity.set(0, 0, 0);
+      this.keepInside(state);
+    }
+  }
+
   /** Call before the solver steps: snaps the bodies back into shape using the latest readback. */
   beforeStep(): void {
     const solver = this.solver;
@@ -276,16 +319,17 @@ export class RigidBodies {
     this.fittedStep = this.freshStep;
 
     for (const state of this.states) {
-      this.fit(state, this.fresh);
+      // (A held thing goes where hold puts it: what the solver did to it is not read back.)
+      if (!state.held) this.fit(state, this.fresh);
       this.touch(state, this.fresh, covered, solver.gravity.value as THREE.Vector3);
     }
     this.keepApart();
     for (const state of this.states) state.touched = false;
     this.followFingers(solver, covered);
-    this.carry(covered);
+    this.throwLetGo();
     for (const state of this.states) {
       this.settle(state, covered, solver.gravity.value as THREE.Vector3);
-      this.advance(state, elapsed);
+      if (!state.held) this.advance(state, elapsed);
       this.keepInside(state);
       this.writeBody(state, target);
     }
@@ -444,6 +488,9 @@ export class RigidBodies {
 
     // Water: slows drifting and spinning, and carries some or all of the weight.
     const submerged = wet / count;
+    state.inWater = submerged;
+    // (A held thing is only measured here: its motion is set by hold.)
+    if (state.held) return;
     state.velocity.multiplyScalar(Math.exp(-WATER_DRAG * submerged * seconds));
     state.angularVelocity.multiplyScalar(Math.exp(-WATER_SPIN_DRAG * submerged * seconds));
     // (How much of its weight the water carries. Something lighter than water is carried
@@ -526,7 +573,8 @@ export class RigidBodies {
         if (overlap <= 0) continue;
         if (distance < 1e-4) between.set(1, 0, 0); else between.divideScalar(distance);
 
-        const shareA = B.count / (A.count + B.count); // the lighter one moves more
+        // The lighter one moves more; a held one does not move at all (the hand holding it wins).
+        const shareA = A.held === B.held ? B.count / (A.count + B.count) : A.held ? 0 : 1;
         A.position.addScaledVector(between, -overlap * shareA);
         B.position.addScaledVector(between, overlap * (1 - shareA));
 
@@ -586,8 +634,8 @@ export class RigidBodies {
     });
   }
 
-  /** Takes each figure a finger has hold of towards that finger (see GRAB_PULL), and sends off any just thrown. */
-  private carry(seconds: number): void {
+  /** Sends off anything a finger has just let go of, at the speed it was thrown (see Fingers). */
+  private throwLetGo(): void {
     for (const thrown of this.throws) {
       const state = this.states.find((candidate) => candidate === thrown.body);
       if (!state) continue;
@@ -598,21 +646,15 @@ export class RigidBodies {
       state.stillFor = 0;
     }
     this.throws.length = 0;
-
-    for (const grab of this.grabs) {
-      if (!grab) continue;
-      const state = this.states.find((candidate) => candidate === grab.body);
-      if (!state) continue;
-      state.touched = true;
-      const ease = THREE.MathUtils.lerp(1, GRAB_IN_SAND, THREE.MathUtils.smoothstep(state.inSand, SAND_HOLDS[0], SAND_HOLDS[1]));
-      const wanted = this.dv.copy(grab.target).sub(state.position).multiplyScalar(GRAB_PULL * ease).clampLength(0, GRAB_FASTEST * ease);
-      state.velocity.lerp(wanted, Math.min(1, GRAB_GRIP * ease * seconds));
-      state.angularVelocity.multiplyScalar(Math.exp(-GRAB_STEADIES * seconds));
-    }
   }
 
   /** Brings a grounded, nearly still body to rest, and lets it go again when something moves it (see REST_SPEED). */
   private settle(state: BodyState, seconds: number, gravity: THREE.Vector3): void {
+    if (state.held) {
+      state.atRest = false;
+      state.stillFor = 0;
+      return;
+    }
     const pull = gravity.length();
     const down = this.down.copy(gravity).divideScalar(Math.max(pull, 1e-6));
     // Speed across the ground only. On a hard floor the solver hands back, every frame, the
