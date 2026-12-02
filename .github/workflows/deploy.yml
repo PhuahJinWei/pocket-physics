@@ -1,39 +1,75 @@
-# Builds the site and publishes it to GitHub Pages on every push to main.
+# Builds the site on every push and pull request, and publishes it to GitHub Pages from main.
+#
 # One-time setup in the GitHub repo: Settings -> Pages -> Source: "GitHub Actions".
-name: Deploy to GitHub Pages
+#
+# How work reaches the site:
+#   1. Change things on a branch (or on main), with the version in package.json raised.
+#   2. A pull request into main is built and type-checked here, but not published.
+#   3. A push to main (or a merged pull request) is built and published. The page checks
+#      version.json each time it is opened, so phones that still hold the old copy reload.
+#   Re-publish by hand: Actions -> "Build and deploy" -> Run workflow.
+name: Build and deploy
 
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    # A newer push to the same branch makes an unfinished build pointless.
+    concurrency:
+      group: build-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Two commits, so the version can be compared with the one before.
+          fetch-depth: 2
+
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
+
       - run: npm ci
+
+      # Type-checks, then builds into dist/ (with dist/version.json stamped with the
+      # version, the time and this commit).
       - run: npm run build
-      - uses: actions/upload-pages-artifact@v3
+
+      - name: Check the version was raised
+        run: |
+          now=$(node -p "require('./package.json').version")
+          before=$(git show HEAD~1:package.json 2>/dev/null | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).version" 2>/dev/null || echo none)
+          echo "Version $now (before: $before)"
+          if [ "$now" = "$before" ]; then
+            echo "::warning title=Version not raised::package.json is still $now. Raise it so phones can tell the new build from the old one."
+          fi
+          cat dist/version.json
+
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: dist
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    # One publish at a time, and a publish that has started is allowed to finish.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

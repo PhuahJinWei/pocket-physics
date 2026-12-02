@@ -2,6 +2,8 @@
 // has filled and settled, when it goes by itself) and short messages near the bottom of the
 // screen. The markup and styles are in index.html.
 
+import { versionLabel } from './Updates';
+
 const byId = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 
 /** How long a short message stays up, in seconds. */
@@ -15,6 +17,8 @@ export class Screens {
   /** @param touch A touch screen (phone or tablet), as opposed to a mouse: picks the wording everywhere. */
   constructor(touch: boolean) {
     document.body.classList.add(touch ? 'touch' : 'mouse');
+    // Which build this is, on the loading screen and at the foot of the panel.
+    for (const el of document.querySelectorAll('.version')) el.textContent = versionLabel();
   }
 
   /** True until the tank has loaded and settled. */

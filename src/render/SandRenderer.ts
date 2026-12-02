@@ -22,7 +22,7 @@
 
 import * as THREE from 'three/webgpu';
 import * as TSL from 'three/tsl';
-import { depthBlurMaterial } from './depthBlur';
+import { depthBlurMaterial, unpackExtras } from './depthBlur';
 import { DentLayer, type DentSource } from './DentLayer';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -204,8 +204,9 @@ export class SandRenderer {
     const smooth = { type: THREE.HalfFloatType, magFilter: THREE.LinearFilter, minFilter: THREE.LinearFilter, depthBuffer: false };
 
     this.distanceTarget = new THREE.RenderTarget(1, 1, { ...data, depthBuffer: true });
-    this.blurA = new THREE.RenderTarget(1, 1, { ...data, depthBuffer: false });
-    this.blurB = new THREE.RenderTarget(1, 1, { ...data, depthBuffer: false });
+    // (The smoothed image: distance, and the shade and wetness packed into one number. See packExtras.)
+    this.blurA = new THREE.RenderTarget(1, 1, { ...data, format: THREE.RGFormat, depthBuffer: false });
+    this.blurB = new THREE.RenderTarget(1, 1, { ...data, format: THREE.RGFormat, depthBuffer: false });
     this.amountTarget = new THREE.RenderTarget(1, 1, smooth);
     this.surfaceTarget = new THREE.RenderTarget(1, 1, smooth);
     this.extrasTarget = new THREE.RenderTarget(1, 1, smooth);
@@ -283,9 +284,13 @@ export class SandRenderer {
     (this.amountMesh as N).count = count;
     this.amountMesh.frustumCulled = false;
 
-    // 3. smooth
+    // 3. smooth: two rounds of horizontal + vertical blur, a wide one and then a fine one
     const blur = (source: THREE.RenderTarget, dx: number, dy: number, stride: number) =>
-      depthBlurMaterial(source.texture, this.texel, dx, dy, stride, { depthSigma: DEPTH_SIGMA, carryExtras: true, fillAbove: HOLE_FILL_ABOVE });
+      depthBlurMaterial(source.texture, this.texel, dx, dy, stride, {
+        depthSigma: DEPTH_SIGMA,
+        carryExtras: source === this.distanceTarget ? 'spread' : 'packed',
+        fillAbove: HOLE_FILL_ABOVE,
+      });
     this.blurPasses = [
       { material: blur(this.distanceTarget, 1, 0, 2), target: this.blurA },
       { material: blur(this.blurA, 0, 1, 2), target: this.blurB },
@@ -473,7 +478,7 @@ export class SandRenderer {
           }
         }
         const pairs = RELIEF_RADII.length * 4;
-        result.assign(vec4(value.g, value.b, clamp(relief.div(2 * RELIEF_DEPTH * pairs), -1, 1), 1));
+        result.assign(vec4(unpackExtras(value.g), clamp(relief.div(2 * RELIEF_DEPTH * pairs), -1, 1), 1));
       });
 
       return result;
@@ -501,101 +506,109 @@ export class SandRenderer {
     material.depthNode = viewZToPerspectiveDepth(viewZ, cameraNear, cameraFar);
 
     material.fragmentNode = Fn(() => {
-      // Steady random numbers per grain-sized patch of screen. The camera is fixed to the
-      // container, so this speckle stays put on sand that is not moving.
-      // How much of the sand here is in flight (0 to 1).
-      const amounts = texture(this.amountTarget.texture, screenUV);
-      const flying = SHOWER_ON
-        ? smoothstep(SHOWER[0], SHOWER[1], amounts.g.div(max(amounts.r.add(amounts.g.mul(FLYING_THIN)), 0.0001))).toVar()
-        : float(0).toVar();
-      // For sand in flight the patches are streaks along the fall, travelling with it.
-      const down = normalize(this.fall.add(vec2(0, 0.0001)));
-      const inGrains = screenCoordinate.xy.div(this.grainSize);
-      const streak = vec2(dot(inGrains, vec2(down.y, down.x.negate())), dot(inGrains, down).sub(this.fallen).div(SHOWER_STREAK));
-      const patch = floor(select(flying.greaterThan(SHOWER_STREAKS_FROM), streak, inGrains));
-      const screenGrain = fract(sin(dot(patch, vec2(12.9898, 78.233))).mul(43758.5453));
-      // On moving sand the grains are the ones carried by the particles (see the distance pass),
-      // so the speckle flows with a pour or a slide, and sand shearing past sand can be seen.
-      const own = texture(this.distanceTarget.texture, screenUV).a;
-      const carried = floor(own).greaterThanEqual(CARRIED_STEPS / 2);
-      const grain = select(carried, fract(own), screenGrain).toVar();
-      const grainB = select(carried, fract(grain.mul(91.17)), fract(sin(dot(patch, vec2(39.3468, 11.1351))).mul(24634.6345))).toVar();
-      const pick = select(carried, fract(grain.mul(53.71)), fract(sin(dot(patch, vec2(27.6193, 57.5831))).mul(35871.2731)));
+      const result = vec4(0, 0, 0, 1).toVar();
+      // No sand here: leave before any of the work below. (Most of the screen is not sand, and
+      // every one of those pixels used to do all of it before being thrown away.)
+      If(surface.a.lessThan(0.5), () => {
+        Discard();
+      }).Else(() => {
+        // Steady random numbers per grain-sized patch of screen. The camera is fixed to the
+        // container, so this speckle stays put on sand that is not moving.
+        // How much of the sand here is in flight (0 to 1).
+        const amounts = texture(this.amountTarget.texture, screenUV);
+        const flying = SHOWER_ON
+          ? smoothstep(SHOWER[0], SHOWER[1], amounts.g.div(max(amounts.r.add(amounts.g.mul(FLYING_THIN)), 0.0001))).toVar()
+          : float(0).toVar();
+        // For sand in flight the patches are streaks along the fall, travelling with it.
+        const down = normalize(this.fall.add(vec2(0, 0.0001)));
+        const inGrains = screenCoordinate.xy.div(this.grainSize);
+        const streak = vec2(dot(inGrains, vec2(down.y, down.x.negate())), dot(inGrains, down).sub(this.fallen).div(SHOWER_STREAK));
+        const patch = floor(select(flying.greaterThan(SHOWER_STREAKS_FROM), streak, inGrains));
+        const screenGrain = fract(sin(dot(patch, vec2(12.9898, 78.233))).mul(43758.5453));
+        // On moving sand the grains are the ones carried by the particles (see the distance pass),
+        // so the speckle flows with a pour or a slide, and sand shearing past sand can be seen.
+        const own = texture(this.distanceTarget.texture, screenUV).a;
+        const carried = floor(own).greaterThanEqual(CARRIED_STEPS / 2);
+        const grain = select(carried, fract(own), screenGrain).toVar();
+        const grainB = select(carried, fract(grain.mul(91.17)), fract(sin(dot(patch, vec2(39.3468, 11.1351))).mul(24634.6345))).toVar();
+        const pick = select(carried, fract(grain.mul(53.71)), fract(sin(dot(patch, vec2(27.6193, 57.5831))).mul(35871.2731)));
 
-      // How solid the sand is here: 1 in a body of sand, less where there is only a little.
-      // That share of the grains is drawn and the rest are left out.
-      const amount = amounts.r;
-      const extras = texture(this.extrasTarget.texture, screenUV);
-      const shade = extras.r.div(max(extras.a, 0.0001));
-      // A mass of sand in flight is not even: it thins in some places and bunches in others.
-      // The particles' own random shade, which travels with them, picks the thin places, so the
-      // falling mass is ragged and seen through in patches instead of one flat sheet.
-      const bunched = mix(1.0, mix(SHOWER_THIN, 1.0, smoothstep(SHOWER_BUNCH[0], SHOWER_BUNCH[1], shade)), flying);
-      const solidity = smoothstep(mix(SPARSE[0], SPARSE_FLYING[0], flying), mix(SPARSE[1], SPARSE_FLYING[1], flying), amount).mul(bunched).toVar();
-      Discard(surface.a.lessThan(0.5).or(pick.greaterThanEqual(solidity)));
+        // How solid the sand is here: 1 in a body of sand, less where there is only a little.
+        // That share of the grains is drawn and the rest are left out.
+        const amount = amounts.r;
+        const extras = texture(this.extrasTarget.texture, screenUV);
+        const shade = extras.r.div(max(extras.a, 0.0001));
+        // A mass of sand in flight is not even: it thins in some places and bunches in others.
+        // The particles' own random shade, which travels with them, picks the thin places, so the
+        // falling mass is ragged and seen through in patches instead of one flat sheet.
+        const bunched = mix(1.0, mix(SHOWER_THIN, 1.0, smoothstep(SHOWER_BUNCH[0], SHOWER_BUNCH[1], shade)), flying);
+        const solidity = smoothstep(mix(SPARSE[0], SPARSE_FLYING[0], flying), mix(SPARSE[1], SPARSE_FLYING[1], flying), amount).mul(bunched).toVar();
+        Discard(pick.greaterThanEqual(solidity));
 
-      // Cut the sand off at the side walls. Doing it here, on the smoothed surface, gives a
-      // clean line where sand meets a wall; cutting each ball separately left a staircase.
-      const at = this.viewPosition(screenUV, viewZ.negate()).xy.add(cameraPosition.xy);
-      Discard(at.x.lessThan(this.boxMin.x).or(at.x.greaterThan(this.boxMax.x))
-        .or(at.y.lessThan(this.boxMin.y)).or(at.y.greaterThan(this.boxMax.y)));
+        // Cut the sand off at the side walls. Doing it here, on the smoothed surface, gives a
+        // clean line where sand meets a wall; cutting each ball separately left a staircase.
+        const at = this.viewPosition(screenUV, viewZ.negate()).xy.add(cameraPosition.xy);
+        Discard(at.x.lessThan(this.boxMin.x).or(at.x.greaterThan(this.boxMax.x))
+          .or(at.y.lessThan(this.boxMin.y)).or(at.y.greaterThan(this.boxMax.y)));
 
-      const wet = extras.g.div(max(extras.a, 0.0001));
-      const relief = extras.b.div(max(extras.a, 0.0001));
+        const wet = extras.g.div(max(extras.a, 0.0001));
+        const relief = extras.b.div(max(extras.a, 0.0001));
 
-      // The smooth surface direction, trusted less where the sand is sparse (a lone clump
-      // should not be lit like a ball). Then each grain faces a slightly different way, which
-      // is what makes sand look matt.
-      const slope = surface.rg.div(coverage);
-      // (The slopes are drawn steeper than they are. The surface is smoothed, which flattens
-      // every edge: at face value the wall of a dent was lit almost like level sand, and a
-      // dent read as a stain. Steepened, its far wall catches the light and its near wall is
-      // in shade.)
-      // On top of that goes the sharp shape of any finger dent here (see DentLayer): a surface
-      // rising to the right leans its normal to the left.
-      // (Dry sand takes a shallow bowl; damp sand holds a steep-sided pit.)
-      const damp = smoothstep(0.2, 0.7, wet);
-      const dentSlope = this.dents ? this.dents.slope(screenUV, damp).mul(DENT_STEEPNESS) : vec2(0);
-      const steep = slope.mul(RELIEF_STEEPEN).sub(dentSlope);
-      const smoothNormal = normalize(vec3(steep, sqrt(max(float(1).sub(dot(slope, slope)), 0.0001))));
-      // The floor of a dent sits in its own shade; and the sand is a little darker towards the
-      // edge of a body of it, where it thins out, which is what gives it some thickness to the
-      // eye (a patch of sand lying on the wall looked like a paper cut-out).
-      const dentShade = this.dents ? float(1).sub(this.dents.pit(screenUV, damp).mul(DENT_SHADE)) : float(1);
-      const edgeShade = mix(EDGE_SHADE, 1.0, smoothstep(0.5, 0.92, surface.a));
-      // Even in solid sand the surface direction is only partly trusted: it comes from a few
-      // coarse particles, and taken at face value loose or falling sand looks lumpy.
-      // (Moving sand trusts it less again: on a tumbling mass the smoothed surface, and the darker
-      // rim where it thins, came and went as soft dark blotches and streaks, read as stains.)
-      const surfaceLike = float(1).sub(flying).mul(select(carried, CARRIED_SURFACE, 1.0));
-      const facing = mix(vec3(0, 0, 1), smoothNormal, solidity.mul(0.85).mul(surfaceLike));
-      const normal = normalize(facing.add(vec3(grain.sub(0.5), grainB.sub(0.5), 0).mul(0.35)));
-      // Soft light: sand is matt and lit from all round, so even faces turned away stay fairly bright.
-      const light = max(dot(normal, this.lightDirection), 0).mul(0.62).add(0.52);
+        // The smooth surface direction, trusted less where the sand is sparse (a lone clump
+        // should not be lit like a ball). Then each grain faces a slightly different way, which
+        // is what makes sand look matt.
+        const slope = surface.rg.div(coverage);
+        // (The slopes are drawn steeper than they are. The surface is smoothed, which flattens
+        // every edge: at face value the wall of a dent was lit almost like level sand, and a
+        // dent read as a stain. Steepened, its far wall catches the light and its near wall is
+        // in shade.)
+        // On top of that goes the sharp shape of any finger dent here (see DentLayer): a surface
+        // rising to the right leans its normal to the left.
+        // (Dry sand takes a shallow bowl; damp sand holds a steep-sided pit.)
+        const damp = smoothstep(0.2, 0.7, wet);
+        const dentSlope = this.dents ? this.dents.slope(screenUV, damp).mul(DENT_STEEPNESS) : vec2(0);
+        const steep = slope.mul(RELIEF_STEEPEN).sub(dentSlope);
+        const smoothNormal = normalize(vec3(steep, sqrt(max(float(1).sub(dot(slope, slope)), 0.0001))));
+        // The floor of a dent sits in its own shade; and the sand is a little darker towards the
+        // edge of a body of it, where it thins out, which is what gives it some thickness to the
+        // eye (a patch of sand lying on the wall looked like a paper cut-out).
+        const dentShade = this.dents ? float(1).sub(this.dents.pit(screenUV, damp).mul(DENT_SHADE)) : float(1);
+        const edgeShade = mix(EDGE_SHADE, 1.0, smoothstep(0.5, 0.92, surface.a));
+        // Even in solid sand the surface direction is only partly trusted: it comes from a few
+        // coarse particles, and taken at face value loose or falling sand looks lumpy.
+        // (Moving sand trusts it less again: on a tumbling mass the smoothed surface, and the darker
+        // rim where it thins, came and went as soft dark blotches and streaks, read as stains.)
+        const surfaceLike = float(1).sub(flying).mul(select(carried, CARRIED_SURFACE, 1.0));
+        const facing = mix(vec3(0, 0, 1), smoothNormal, solidity.mul(0.85).mul(surfaceLike));
+        const normal = normalize(facing.add(vec3(grain.sub(0.5), grainB.sub(0.5), 0).mul(0.35)));
+        // Soft light: sand is matt and lit from all round, so even faces turned away stay fairly bright.
+        const light = max(dot(normal, this.lightDirection), 0).mul(0.62).add(0.52);
 
-      // Mostly tan, with the odd dark grain and the odd pale one.
-      const tan = mix(vec3(0.60, 0.46, 0.28), vec3(0.78, 0.64, 0.43), grain);
-      const withDark = mix(tan, vec3(0.30, 0.22, 0.14), grainB.greaterThan(0.94).select(0.75, 0.0));
-      const dry = mix(withDark, vec3(0.95, 0.90, 0.78), grainB.lessThan(0.03).select(0.7, 0.0));
+        // Mostly tan, with the odd dark grain and the odd pale one.
+        const tan = mix(vec3(0.60, 0.46, 0.28), vec3(0.78, 0.64, 0.43), grain);
+        const withDark = mix(tan, vec3(0.30, 0.22, 0.14), grainB.greaterThan(0.94).select(0.75, 0.0));
+        const dry = mix(withDark, vec3(0.95, 0.90, 0.78), grainB.lessThan(0.03).select(0.7, 0.0));
 
-      // Wet sand is much darker and browner: the one thing that tells it from dry at a glance.
-      // (Deeper than it was, 0.38 0.34 0.27: testers took sand under water, and sand just out of it,
-      // for dry.)
-      const colour = mix(dry, dry.mul(vec3(0.24, 0.2, 0.14)), smoothstep(0.1, 0.9, wet));
-      // Faint patches of lighter and darker sand, carried along by the particles.
-      // (Half as strong on wet sand: on its deep brown the patches read as dark marbling, like a stain.)
-      const mottleRange = mix(0.22, 0.11, smoothstep(0.3, 0.9, wet));
-      const mottle = shade.sub(0.5).mul(mottleRange).add(1);
+        // Wet sand is much darker and browner: the one thing that tells it from dry at a glance.
+        // (Deeper than it was, 0.38 0.34 0.27: testers took sand under water, and sand just out of it,
+        // for dry.)
+        const colour = mix(dry, dry.mul(vec3(0.24, 0.2, 0.14)), smoothstep(0.1, 0.9, wet));
+        // Faint patches of lighter and darker sand, carried along by the particles.
+        // (Half as strong on wet sand: on its deep brown the patches read as dark marbling, like a stain.)
+        const mottleRange = mix(0.22, 0.11, smoothstep(0.3, 0.9, wet));
+        const mottle = shade.sub(0.5).mul(mottleRange).add(1);
 
-      // Hollows sit in their own shadow; rises catch a little more light.
-      // (Never darker than half: at the rim of a body of sand the hollow reading runs away, and unchecked it painted black bands there.)
-      const depthShade = max(float(1).sub(max(relief, 0).mul(HOLLOW_SHADE)), 0.5).add(min(max(relief.negate(), 0).mul(RISE_SHINE), 0.3));
+        // Hollows sit in their own shadow; rises catch a little more light.
+        // (Never darker than half: at the rim of a body of sand the hollow reading runs away, and unchecked it painted black bands there.)
+        const depthShade = max(float(1).sub(max(relief, 0).mul(HOLLOW_SHADE)), 0.5).add(min(max(relief.negate(), 0).mul(RISE_SHINE), 0.3));
 
-      // (Nor on moving sand, where the measured hollows come and go from frame to frame and read
-      // as dark stains passing through the sand.)
-      const reliefShown = smoothstep(RELIEF_AMOUNT[0], RELIEF_AMOUNT[1], amount).mul(select(carried, 0.0, 1.0));
-      const shaped = mix(float(1), mix(float(1), depthShade, reliefShown).mul(edgeShade), surfaceLike);
-      return vec4(colour.mul(light).mul(mottle).mul(shaped).mul(dentShade), 1);
+        // (Nor on moving sand, where the measured hollows come and go from frame to frame and read
+        // as dark stains passing through the sand.)
+        const reliefShown = smoothstep(RELIEF_AMOUNT[0], RELIEF_AMOUNT[1], amount).mul(select(carried, 0.0, 1.0));
+        const shaped = mix(float(1), mix(float(1), depthShade, reliefShown).mul(edgeShade), surfaceLike);
+        result.assign(vec4(colour.mul(light).mul(mottle).mul(shaped).mul(dentShade), 1));
+      });
+      return result;
     })();
 
     return material;

@@ -81,6 +81,12 @@ export class DentLayer {
   /** Share of every mark wiped this frame because pressed sand is letting go. */
   private readonly release = uniform(0);
   private readonly sources: { position: N; previous: N; radius: N; reach: N }[];
+  /**
+   * False until a finger first presses: the map is then still empty and nothing in it can
+   * change, so it is not worked on at all. (After that it is, every frame, for good: a mark
+   * lasts as long as the sand under it keeps its hollow, which only the map itself can tell.)
+   */
+  private pressedYet = false;
 
   /**
    * @param sandSurface The sand renderer's smoothed surface: blue / alpha = distance behind the
@@ -111,6 +117,8 @@ export class DentLayer {
     const scale = SHORT_SIDE_PIXELS / Math.min(width, height);
     const w = Math.max(2, Math.round(width * scale));
     const h = Math.max(2, Math.round(height * scale));
+    // (A map of a new size starts empty again.)
+    if (this.target.width !== w || this.target.height !== h) this.pressedYet = false;
     this.target.setSize(w, h);
     this.scratch.setSize(w, h);
     this.texel.value.set(1 / w, 1 / h);
@@ -122,6 +130,8 @@ export class DentLayer {
    * @param release Share (0 to 1) of every mark to wipe this frame.
    */
   update(renderer: THREE.WebGPURenderer, sources: readonly DentSource[], release: number): void {
+    if (!this.pressedYet && !sources.some((source) => source !== undefined && source.radius > 0)) return;
+    this.pressedYet = true;
     this.release.value = release;
     this.sources.forEach((source, index) => {
       const input = sources[index];

@@ -25,6 +25,7 @@ const {
   cameraProjectionMatrix, cameraViewMatrix, cameraPosition, cameraNear, cameraFar, positionGeometry,
   viewZToPerspectiveDepth, perspectiveDepthToViewZ, positionWorld, normalWorld,
   abs, clamp, cross, dot, exp, floor, fract, length, max, min, mix, normalize, pow, reflect, sin, smoothstep, sqrt,
+  renderOutput,
 } = TSL as N;
 
 /** Fluid buffers are rendered at this fraction of the canvas resolution (`?scale=` overrides). */
@@ -246,6 +247,8 @@ export interface WaterSource {
   /** TSL storage buffer of particles with a `position` field, in cells. */
   particleBuffer: N;
   particleCount: number;
+  /** The renderer's tone mapping, which the picture is given as it is drawn to the screen (see toScreen). */
+  toneMapping: THREE.ToneMapping;
   /** How many fingers can disturb the ripples at once. */
   maxRippleSources: number;
   /** Tells sand from other solid things: 1 where what lies `distance` cells away at `coord` is sand. */
@@ -292,6 +295,7 @@ export class WaterRenderer {
   private readonly blurPasses: { material: THREE.NodeMaterial; target: THREE.RenderTarget }[];
   private readonly surfaceMaterial: THREE.NodeMaterial;
   private readonly compositeMaterial: THREE.NodeMaterial;
+  private readonly presentMaterial: THREE.NodeMaterial;
   private readonly quad = new THREE.QuadMesh(new THREE.NodeMaterial());
 
   private readonly texel = uniform(new THREE.Vector2(1, 1));
@@ -307,7 +311,9 @@ export class WaterRenderer {
   constructor(private readonly source: WaterSource) {
     const hdr = { type: THREE.HalfFloatType, magFilter: THREE.LinearFilter, minFilter: THREE.LinearFilter };
     // Distances need full 32-bit floats: 16-bit ones are too coarse to take normals from.
-    const data = { type: THREE.FloatType, magFilter: THREE.NearestFilter, minFilter: THREE.NearestFilter };
+    // (One channel of them: the distance is all these hold, and with four channels every pass
+    // over them wrote and read four times the bytes for nothing.)
+    const data = { type: THREE.FloatType, format: THREE.RedFormat, magFilter: THREE.NearestFilter, minFilter: THREE.NearestFilter };
 
     // The scene's depth is kept as a texture, so the water knows what is in front of it.
     this.sceneTarget = new THREE.RenderTarget(1, 1, { ...hdr, depthBuffer: true, depthTexture: new THREE.DepthTexture(1, 1) });
@@ -519,6 +525,11 @@ export class WaterRenderer {
     this.surfaceTarget = new THREE.RenderTarget(1, 1, { ...hdr, depthBuffer: false });
     this.surfaceMaterial = this.buildSurface(this.blurB);
     this.compositeMaterial = this.buildComposite(this.blurB);
+    // The scene as it is, for a tank with no liquid in it (see renderScene).
+    this.presentMaterial = new THREE.NodeMaterial();
+    this.presentMaterial.fragmentNode = this.forScreen(vec4(texture(this.sceneTarget.texture, uv()).rgb, 1));
+    this.presentMaterial.depthTest = false;
+    this.presentMaterial.depthWrite = false;
   }
 
   setSize(width: number, height: number, fovDegrees: number, near: number, far: number): void {
@@ -572,10 +583,38 @@ export class WaterRenderer {
     // the viewer is water pressed against the glass, which should stay smooth.
     this.rippleVisibility.value = THREE.MathUtils.smoothstep(this.up.value.z, 0.25, 0.75);
 
-    renderer.setRenderTarget(null);
-    this.quad.material = this.compositeMaterial;
-    this.quad.render(renderer);
+    this.toScreen(renderer, this.compositeMaterial);
+  }
 
+  /** Draws a tank that has no liquid in it: the scene alone, with none of the liquid's passes. */
+  renderScene(renderer: THREE.WebGPURenderer, scene: THREE.Scene, camera: THREE.Camera): void {
+    renderer.setRenderTarget(this.sceneTarget);
+    renderer.render(scene, camera);
+    this.toScreen(renderer, this.presentMaterial);
+  }
+
+  /**
+   * The finished picture is tone mapped and turned into the screen's colours by the very
+   * shader that draws it (see forScreen), and goes straight onto the screen. Left to the
+   * renderer, it was first drawn into a hidden buffer the size of the screen with four samples a
+   * pixel, and tone mapped from there in another pass over the whole screen: about a ninth of
+   * a frame's whole cost, for a picture that is one flat sheet with no edges to smooth.
+   */
+  private toScreen(renderer: THREE.WebGPURenderer, material: THREE.NodeMaterial): void {
+    const toneMapping = renderer.toneMapping;
+    const colorSpace = renderer.outputColorSpace;
+    renderer.toneMapping = THREE.NoToneMapping;
+    renderer.outputColorSpace = THREE.ColorManagement.workingColorSpace;
+    renderer.setRenderTarget(null);
+    this.quad.material = material;
+    this.quad.render(renderer);
+    renderer.toneMapping = toneMapping;
+    renderer.outputColorSpace = colorSpace;
+  }
+
+  /** A finished colour, tone mapped and in the screen's colour space (see toScreen). */
+  private forScreen(colour: N): N {
+    return renderOutput(colour, this.source.toneMapping, THREE.SRGBColorSpace);
   }
 
   /** View-space position of the water surface seen at `coord`, given its stored distance. */
@@ -655,7 +694,7 @@ export class WaterRenderer {
     const surfaceTexture = this.surfaceTarget.texture;
     const sceneDepthTexture = this.sceneTarget.depthTexture as THREE.DepthTexture;
 
-    material.fragmentNode = Fn(() => {
+    material.fragmentNode = this.forScreen(Fn(() => {
       const coord: N = uv();
       const background = texture(sceneTexture, coord).toVar();
       // Interpolated between buffer pixels, so the surface shading has no blocky steps.
@@ -888,7 +927,7 @@ export class WaterRenderer {
       });
 
       return result;
-    })();
+    })());
 
     material.depthTest = false;
     material.depthWrite = false;
@@ -936,8 +975,8 @@ export interface WallOptions {
   half: THREE.Vector3;
   /** Which way is up (unit vector, uniform), so shadows fall the right way. */
   up: N;
-  /** Things that cast a soft shadow on the walls: centre (uniform vec3) and radius in cells. */
-  casters: { position: N; radius: number }[];
+  /** Things that cast a soft shadow on the walls: centre (uniform vec3), radius in cells, and whether it is in the tank at all (uniform, 1 or 0). */
+  casters: { position: N; radius: number; on: N }[];
   /** The finish (see WALL_LOOKS). White if left out. */
   look?: WallLook;
 }
@@ -951,7 +990,7 @@ const TILE = 4;
  * tile lines also make refraction through the water easy to read.
  */
 export function tiledWallMaterial(options: WallOptions): THREE.MeshStandardNodeMaterial {
-  const material = new THREE.MeshStandardNodeMaterial({ roughness: 0.55, side: THREE.BackSide });
+  const material = wallSurface();
   const centre = uniform(options.centre);
   const half = uniform(options.half);
   const look = options.look ?? WALL_LOOKS.white;
@@ -982,20 +1021,116 @@ export function tiledWallMaterial(options: WallOptions): THREE.MeshStandardNodeM
 
     // A soft shadow below each figure, fading as the figure lifts away from the wall.
     let shade: N = float(1);
-    for (const caster of options.casters) {
-      const offset = world.sub(caster.position);
-      const below = dot(offset, options.up).negate(); // how far under the figure this spot is
-      const sideways = length(offset.add(options.up.mul(below)));
-      const spread = float(caster.radius).mul(float(1).add(max(below, 0).mul(0.06)));
-      const dark = float(1).sub(smoothstep(spread.mul(0.55), spread.mul(1.25), sideways))
-        .mul(smoothstep(-0.5, 1.0, below))
-        .mul(float(1).sub(smoothstep(caster.radius * 1.5, caster.radius * 6, below)));
-      shade = shade.mul(float(1).sub(dark.mul(0.38)));
-    }
+    for (const caster of options.casters) shade = shade.mul(shadowOf(caster, world, options.up));
 
     return base.mul(corner).mul(shade);
   })();
   return material;
+}
+
+/** A wall's surface, before its colour: how rough it is, and that it is seen from inside the box. */
+function wallSurface(): THREE.MeshStandardNodeMaterial {
+  return new THREE.MeshStandardNodeMaterial({ roughness: 0.55, side: THREE.BackSide });
+}
+
+/** How much light one figure's soft shadow leaves at `world` on a wall: 1 outside it, less inside. */
+function shadowOf(caster: { position: N; radius: number }, world: N, up: N): N {
+  const offset = world.sub(caster.position);
+  const below = dot(offset, up).negate(); // how far under the figure this spot is
+  const sideways = length(offset.add(up.mul(below)));
+  const spread = float(caster.radius).mul(float(1).add(max(below, 0).mul(0.06)));
+  const dark = float(1).sub(smoothstep(spread.mul(0.55), spread.mul(1.25), sideways))
+    .mul(smoothstep(-0.5, 1.0, below))
+    .mul(float(1).sub(smoothstep(caster.radius * 1.5, caster.radius * 6, below)));
+  return float(1).sub(dark.mul(0.38));
+}
+
+/**
+ * The walls, drawn the cheap way.
+ *
+ * The lights and the camera are fixed to the box, so a wall looks the same in every frame
+ * except for the soft shadows the figures and stones cast on it. Worked out in full for every
+ * pixel of every frame (tiles, grout, shaded corners and the lights), the walls were half the
+ * cost of drawing the scene. So they are worked out once, into two pictures the size of the
+ * screen, and each frame only reads those and lays the shadows on:
+ *  - `lit`: the walls as the lights leave them, with no shadow on them;
+ *  - `gleam`: the part of that which is the lights' own gleam on the glaze, which a shadow
+ *    does not dim (a shadow here darkens the tile's colour, as it did when it was worked out
+ *    in full).
+ * The result is the same picture: `tiledWallMaterial` is still what both are made with.
+ */
+export class BakedWalls {
+  /** What the box is drawn with. */
+  readonly material: THREE.NodeMaterial;
+
+  private readonly lit: THREE.RenderTarget;
+  private readonly gleam: THREE.RenderTarget;
+  private readonly litMaterial: THREE.MeshStandardNodeMaterial;
+  private readonly gleamMaterial: THREE.MeshStandardNodeMaterial;
+  private readonly bakeScene = new THREE.Scene();
+  private readonly bakeMesh: THREE.Mesh;
+  private stale = true;
+
+  /** @param box The walls' mesh: its shape and place are what the pictures are drawn from. */
+  constructor(private readonly options: WallOptions, box: { geometry: THREE.BufferGeometry; position: THREE.Vector3 }) {
+    const picture = { type: THREE.HalfFloatType, magFilter: THREE.NearestFilter, minFilter: THREE.NearestFilter };
+    this.lit = new THREE.RenderTarget(1, 1, picture);
+    this.gleam = new THREE.RenderTarget(1, 1, picture);
+    this.litMaterial = tiledWallMaterial({ ...options, casters: [] });
+    this.gleamMaterial = wallSurface();
+    this.gleamMaterial.colorNode = vec3(0);
+    this.bakeMesh = new THREE.Mesh(box.geometry, this.litMaterial);
+    this.bakeMesh.position.copy(box.position);
+    this.bakeScene.add(this.bakeMesh);
+
+    this.material = new THREE.NodeMaterial();
+    this.material.side = THREE.BackSide;
+    this.material.fragmentNode = Fn(() => {
+      const shade = float(1).toVar();
+      for (const caster of options.casters) {
+        // (A thing that is not in the tank casts nothing, and costs nothing.)
+        If(caster.on.greaterThan(0.5), () => {
+          shade.mulAssign(shadowOf(caster, positionWorld, options.up));
+        });
+      }
+      const lit = texture(this.lit.texture, screenUV).rgb;
+      const colour = vec3(lit).toVar();
+      // (The gleam is only needed inside a shadow, which is a small part of the walls.)
+      If(shade.lessThan(1), () => {
+        colour.assign(mix(texture(this.gleam.texture, screenUV).rgb, lit, shade));
+      });
+      return vec4(colour, 1);
+    })();
+  }
+
+  setSize(width: number, height: number): void {
+    if (this.lit.width === width && this.lit.height === height) return;
+    this.lit.setSize(width, height);
+    this.gleam.setSize(width, height);
+    this.stale = true;
+  }
+
+  /** Draws the two pictures again if the screen has changed size. Call before the scene is drawn. */
+  update(renderer: THREE.WebGPURenderer, scene: THREE.Scene, camera: THREE.Camera): void {
+    if (!this.stale) return;
+    this.stale = false;
+    // (Under the scene's own lights, as they are now.)
+    for (const child of [...this.bakeScene.children]) if (child !== this.bakeMesh) this.bakeScene.remove(child);
+    scene.traverse((object) => {
+      if ((object as THREE.Light).isLight) this.bakeScene.add(object.clone());
+    });
+    for (const [material, target] of [[this.litMaterial, this.lit], [this.gleamMaterial, this.gleam]] as const) {
+      this.bakeMesh.material = material;
+      renderer.setRenderTarget(target);
+      renderer.render(this.bakeScene, camera);
+    }
+    renderer.setRenderTarget(null);
+  }
+
+  /** The walls worked out in full every frame, as they were: only for checking the cheap way against. */
+  reference(): THREE.MeshStandardNodeMaterial {
+    return tiledWallMaterial(this.options);
+  }
 }
 
 /** floor() of each component, and a steady pseudo-random number from a tile's indices. */

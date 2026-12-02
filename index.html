@@ -91,6 +91,14 @@
         letter-spacing: 0.01em;
       }
       .loading p { margin: 0; color: var(--ink-soft); font-size: 14px; }
+      .loading .version {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: calc(18px + env(safe-area-inset-bottom));
+        font-size: 11.5px;
+        opacity: 0.7;
+      }
       .dots i { font-style: normal; animation: dot 1.2s infinite; }
       .dots i:nth-child(2) { animation-delay: 0.2s; }
       .dots i:nth-child(3) { animation-delay: 0.4s; }
@@ -252,6 +260,7 @@
         stroke-linejoin: round;
       }
       .keys { margin: 8px 0 0; color: var(--ink-soft); font-size: 12px; }
+      .panel .version { margin: 12px 0 0; color: var(--ink-soft); font-size: 11.5px; text-align: center; opacity: 0.8; }
 
       .wide {
         width: 100%;
@@ -321,6 +330,7 @@
     <div class="loading" id="loading" role="status">
       <h1>Pocket Tank</h1>
       <p>Filling the tank<span class="dots" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span></p>
+      <p class="version"></p>
     </div>
 
     <nav class="corner" id="corner" hidden>
@@ -379,6 +389,7 @@
       </div>
 
       <button class="wide" id="restart-button" type="button">Start over</button>
+      <p class="version"></p>
     </section>
 
     <p class="toast" id="toast" role="status" hidden></p>

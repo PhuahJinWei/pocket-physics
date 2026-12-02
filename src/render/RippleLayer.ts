@@ -16,6 +16,14 @@ import * as TSL from 'three/tsl';
 type N = any;
 const { Fn, uniform, uv, texture, vec2, vec4, dot, exp } = TSL as N;
 
+/**
+ * This long (seconds) after the last touch the rings are gone: the steepest slope left in the
+ * map is then about a hundred-thousandth of what a finger made (measured: a ten-thousandth by
+ * 28 seconds, falling tenfold every ten). The map is laid flat and left alone until the next
+ * touch, since most of the time nobody is touching the water at all.
+ */
+const GONE_AFTER = 45;
+
 /** Ripple map resolution along the short edge of the screen. Also sets how fast rings travel. */
 const SHORT_SIDE_PIXELS = 128;
 /** Wave stiffness per pass; must stay below 2 for the simulation to remain stable. */
@@ -47,6 +55,10 @@ export class RippleLayer {
   private readonly texel = uniform(new THREE.Vector2(1, 1));
   private readonly sources: { position: N; strength: N }[];
   private pendingSeconds = 0;
+  /** Seconds since a finger last disturbed the water, and whether the map has been laid flat since (see GONE_AFTER). */
+  private quietFor = Infinity;
+  private flat = false;
+  private readonly flatten: THREE.NodeMaterial;
 
   /**
    * @param waterDepth Smoothed water-distance buffer; zero wherever there is no water.
@@ -70,6 +82,10 @@ export class RippleLayer {
     // Two passes per update, target -> scratch -> target, so `target` is always the latest.
     this.firstPass = this.stepMaterial(this.target.texture, waterDepth, true);
     this.secondPass = this.stepMaterial(this.scratch.texture, waterDepth, false);
+    this.flatten = new THREE.NodeMaterial();
+    this.flatten.fragmentNode = vec4(0, 0, 0, 1);
+    this.flatten.depthTest = false;
+    this.flatten.depthWrite = false;
   }
 
   setSize(width: number, height: number): void {
@@ -83,6 +99,22 @@ export class RippleLayer {
 
   /** Advance the ripples. `sources` are this frame's finger disturbances. */
   update(renderer: THREE.WebGPURenderer, dt: number, sources: readonly RippleSource[]): void {
+    const touched = sources.some((source) => source !== undefined && source.strength !== 0);
+    this.quietFor = touched ? 0 : this.quietFor + dt;
+    if (this.quietFor > GONE_AFTER) {
+      if (!this.flat) {
+        for (const target of [this.scratch, this.target]) {
+          renderer.setRenderTarget(target);
+          this.quad.material = this.flatten;
+          this.quad.render(renderer);
+        }
+        this.flat = true;
+      }
+      this.pendingSeconds = 0;
+      return;
+    }
+    this.flat = false;
+
     this.pendingSeconds = Math.min(this.pendingSeconds + dt, 2 / PAIRS_PER_SECOND);
     const pairs = Math.floor(this.pendingSeconds * PAIRS_PER_SECOND + 0.05);
     this.pendingSeconds = Math.max(0, this.pendingSeconds - pairs / PAIRS_PER_SECOND);

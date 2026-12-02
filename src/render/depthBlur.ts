@@ -9,12 +9,23 @@ import * as TSL from 'three/tsl';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type N = any;
-const { Fn, uv, texture, select, float, vec2, vec4, exp, max } = TSL as N;
+const { Fn, uv, texture, select, float, vec2, vec4, exp, max, clamp, floor, fract } = TSL as N;
 
 /** Blur taps on each side of the centre pixel. */
 const BLUR_TAPS = 5;
 /** Outline tidy-up: a covered pixel is emptied when less than this share of its neighbours is covered. */
 const OUTLINE_TRIM_BELOW = 0.3;
+
+/**
+ * Two values, each from 0 to 1, as one number: the first in 1023 steps as its whole part, the
+ * second (halved, so that a full 1 fits) as its fraction. The blurred image then needs two
+ * channels, not four: half the bytes for every pass to write and read, which is most of what
+ * a pass over it costs. (1023 steps of a shade and 8000 of a wetness are finer than any
+ * screen shows.)
+ */
+export const packExtras = (extras: N): N => floor(clamp(extras.x, 0, 1).mul(1023).add(0.5)).add(clamp(extras.y, 0, 1).mul(0.5));
+/** The two values back out of one packed by packExtras. */
+export const unpackExtras = (packed: N): N => vec2(floor(packed).div(1023), fract(packed).mul(2));
 
 export interface DepthBlurOptions {
   /**
@@ -24,10 +35,12 @@ export interface DepthBlurOptions {
    */
   depthSigma?: number;
   /**
-   * Also smooth the green and blue channels (extra per-particle values travelling with the
-   * surface), using the same weights as the distance.
+   * Also smooth two extra per-particle values travelling with the surface (each 0 to 1), using
+   * the same weights as the distance. This says how `source` holds them: 'spread' over its
+   * green and blue channels (as the particles' own pass writes them), or 'packed' into green
+   * alone (as this blur writes them: see packExtras). Left out, there are none.
    */
-  carryExtras?: boolean;
+  carryExtras?: 'spread' | 'packed';
   /**
    * An empty pixel is filled in when more than this share of its neighbours is covered.
    * Lower closes up ragged notches more eagerly; higher keeps real holes open.
@@ -56,7 +69,8 @@ export function depthBlurMaterial(
   options: DepthBlurOptions = {},
 ): THREE.NodeMaterial {
   const depthSigma = options.depthSigma ?? 0.9;
-  const carry = options.carryExtras ?? false;
+  const carry = options.carryExtras !== undefined;
+  const extrasOf = (texel: N): N => (options.carryExtras === 'packed' ? unpackExtras(texel.g) : texel.gb);
   const fillAbove = options.fillAbove ?? 0.6;
 
   const material = new THREE.NodeMaterial();
@@ -72,7 +86,7 @@ export function depthBlurMaterial(
     const coveredWeight = float(0).toVar();
     const coveredSum = float(0).toVar();
     // The same two running totals for the extra channels.
-    const extraSum = centreTexel.gb.toVar();
+    const extraSum = extrasOf(centreTexel).toVar();
     const coveredExtra = vec2(0).toVar();
     let totalWeight = 0;
 
@@ -91,8 +105,9 @@ export function depthBlurMaterial(
         coveredSum.addAssign(sample.mul(isCovered).mul(spatial));
 
         if (carry) {
-          extraSum.addAssign(tap.gb.mul(weight));
-          coveredExtra.addAssign(tap.gb.mul(isCovered).mul(spatial));
+          const tapExtras = extrasOf(tap).toVar();
+          extraSum.addAssign(tapExtras.mul(weight));
+          coveredExtra.addAssign(tapExtras.mul(isCovered).mul(spatial));
         }
         totalWeight += spatial;
       }
@@ -108,7 +123,7 @@ export function depthBlurMaterial(
     if (!carry) return vec4(distance, 0, 0, 1);
 
     const extras = select(centre.greaterThan(0), extraSum.div(weightSum), coveredExtra.div(max(coveredWeight, 0.0001)));
-    return vec4(distance, extras, 1);
+    return vec4(distance, packExtras(extras), 0, 1);
   })();
 
   material.depthTest = false;

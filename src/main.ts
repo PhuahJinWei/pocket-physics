@@ -6,7 +6,8 @@ import { Fingers, type GlassView } from './input/Fingers';
 import { DebugHud } from './ui/DebugHud';
 import { Screens } from './ui/Screens';
 import { Controls } from './ui/Controls';
-import { WaterRenderer, WALL_LOOKS, tiledWallMaterial } from './render/WaterRenderer';
+import { watchForUpdates } from './ui/Updates';
+import { BakedWalls, WaterRenderer, WALL_LOOKS } from './render/WaterRenderer';
 import { SandRenderer } from './render/SandRenderer';
 import { RigidBodies, type BodyPlacement } from './sim/RigidBodies';
 import { loadCharacter, type CharacterId } from './characters/Character';
@@ -208,7 +209,9 @@ async function boot(): Promise<void> {
 
   const renderer = new THREE.WebGPURenderer({
     canvas,
-    antialias: true,
+    // (Nothing is drawn onto the screen but one flat picture, which has no edges to smooth:
+    // see WaterRenderer.toScreen. Only the raw-particle test view draws there directly.)
+    antialias: query.get('view') === 'balls',
     requiredLimits: { maxStorageBuffersInVertexStage: 1 },
   });
   // `?dpr=` forces the pixel density, to check a phone-like density on a desktop screen.
@@ -299,6 +302,7 @@ async function boot(): Promise<void> {
   const water = new WaterRenderer({
     particleBuffer: solver.particleBuffer,
     particleCount: solver.particleCount,
+    toneMapping: renderer.toneMapping,
     maxRippleSources: MAX_FINGERS,
     sandMask: sand ? (coord, distance) => sand.maskAt(coord, distance) : undefined,
     sandAhead: sand ? (coord, distance) => sand.aheadAt(coord, distance) : undefined,
@@ -326,18 +330,18 @@ async function boot(): Promise<void> {
   const casters = things.map((thing) => ({
     position: uniform(new THREE.Vector3()),
     radius: Math.cbrt((3 * thing.shape.points.length) / 3 / (4 * Math.PI * 1.5)),
+    on: uniform(0),
   }));
-  const box = new THREE.Mesh(
-    new THREE.BoxGeometry(innerX, innerY, DEPTH_CELLS),
-    tiledWallMaterial({
-      centre: grid.clone().multiplyScalar(0.5),
-      half: new THREE.Vector3(innerX / 2, innerY / 2, DEPTH_CELLS / 2),
-      up: wallUp,
-      casters,
-      look: wallLook,
-    }),
-  );
+  const box = new THREE.Mesh(new THREE.BoxGeometry(innerX, innerY, DEPTH_CELLS));
   box.position.copy(grid).multiplyScalar(0.5);
+  const walls = new BakedWalls({
+    centre: grid.clone().multiplyScalar(0.5),
+    half: new THREE.Vector3(innerX / 2, innerY / 2, DEPTH_CELLS / 2),
+    up: wallUp,
+    casters,
+    look: wallLook,
+  }, box);
+  box.material = walls.material;
   scene.add(box);
 
   scene.add(new THREE.HemisphereLight(0xffffff, 0xd4d8de, 1.6));
@@ -362,6 +366,7 @@ async function boot(): Promise<void> {
     const buffer = renderer.getDrawingBufferSize(new THREE.Vector2());
     water.setSize(buffer.x, buffer.y, CAMERA_FOV, camera.near, camera.far);
     sand?.setSize(buffer.x, buffer.y, CAMERA_FOV);
+    walls.setSize(buffer.x, buffer.y);
     canvas.style.width = `${size.width}px`;
     canvas.style.height = `${size.height}px`;
     canvas.style.transform = `translate(-50%, -50%) rotate(${size.rotation}deg)`;
@@ -544,7 +549,7 @@ async function boot(): Promise<void> {
       drawLens = () => lensContext.drawImage(canvas, x, y, width, height, 0, 0, lens.width, lens.height);
     };
 
-    (window as unknown as Record<string, unknown>).__tank = { renderer, solver, tilt, fingers, water, sand, scene, camera, bodies, characters, rocks, screens, controls, magnify, floatsPerParticle: FLOATS_PER_PARTICLE, clock: devClock };
+    (window as unknown as Record<string, unknown>).__tank = { renderer, solver, tilt, fingers, water, sand, walls, box, scene, camera, bodies, characters, rocks, screens, controls, magnify, floatsPerParticle: FLOATS_PER_PARTICLE, clock: devClock };
   }
 
   // ---- keeping up --------------------------------------------------------------------------
@@ -660,6 +665,7 @@ async function boot(): Promise<void> {
       thing.object.position.copy(body.position);
       thing.object.quaternion.copy(body.quaternion);
       casters[index].position.value.copy(body.active ? body.position : FAR_AWAY);
+      casters[index].on.value = body.active ? 1 : 0;
     });
     // Rocks get wet in water and dry off slowly out of it.
     rocks.forEach((rock, index) => {
@@ -667,6 +673,7 @@ async function boot(): Promise<void> {
       if (body.active) rock.update(body.inWater, dt);
     });
     if (tilt.gravity.lengthSq() > 1e-6) wallUp.value.copy(tilt.gravity).negate().normalize();
+    walls.update(renderer, scene, camera);
     // The sand's surface has to be worked out before the scene that contains it is drawn.
     if (sand) {
       // Where each fingertip is and how far in it has pushed, for the sharp dents in the sand.
@@ -690,8 +697,10 @@ async function boot(): Promise<void> {
     }
     // (With no liquid in the tank there is nothing for the liquid's passes to draw: about 4 ms
     // of a phone-shaped frame went on them in a tank of sand alone.)
-    if (showBalls || particleCount === 0) {
+    if (showBalls) {
       renderer.render(scene, camera);
+    } else if (particleCount === 0) {
+      water.renderScene(renderer, scene, camera);
     } else {
       // Keep the reflected sky level with the real world, and the sun a fixed way off overhead.
       up.copy(tilt.gravity).negate().normalize();
@@ -725,6 +734,9 @@ function readThings(): { characters: string[]; rocks: number } | null {
   }
   return null;
 }
+
+// First, so that even an old copy that cannot start any more still finds the new one.
+watchForUpdates();
 
 boot().catch((error: unknown) => {
   // (Visitors get the message; the full trace is for dev mode.)

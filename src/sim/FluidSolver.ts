@@ -419,16 +419,20 @@ export class FluidSolver {
       x: { type: 'int', atomic: true },
       y: { type: 'int', atomic: true },
       z: { type: 'int', atomic: true },
-      mass: { type: 'int', atomic: true },
-      // Sand alone and water alone, so a grain can tell packed sand from sand hanging in water.
+      // How much of each kind of thing is in the cell: sand, water and solid bodies, each counted
+      // on its own (so a grain can tell packed sand from sand hanging in water). The cell's whole
+      // mass is their sum, worked out once a step from these: see sumMass.
       sand: { type: 'int', atomic: true },
       water: { type: 'int', atomic: true },
+      body: { type: 'int', atomic: true },
       // Wetness carried by the sand here, so damp can spread from grain to grain.
       damp: { type: 'int', atomic: true },
     });
 
     const cellBuffer: N = instancedArray(cellCount, cellStruct as N);
     const cellBufferFloat: N = instancedArray(cellCount, 'vec4');
+    /** Each cell's whole mass (see sumMass). */
+    const massBuffer: N = instancedArray(cellCount, 'float');
 
     // ---- helpers -------------------------------------------------------------------------
 
@@ -475,17 +479,29 @@ export class FluidSolver {
       atomicStore(cell.get('x'), 0);
       atomicStore(cell.get('y'), 0);
       atomicStore(cell.get('z'), 0);
-      atomicStore(cell.get('mass'), 0);
       atomicStore(cell.get('sand'), 0);
       atomicStore(cell.get('water'), 0);
+      atomicStore(cell.get('body'), 0);
       atomicStore(cell.get('damp'), 0);
     })().compute(cellCount).setName('clearGrid');
+
+    // ---- the grid's whole mass ------------------------------------------------------------
+
+    // Every particle used to add its mass to its cells' total as well as to the count of its
+    // own kind: 27 more additions per particle per step, into memory every other particle is
+    // adding to as well, for a number that is only the three counts added up. So they are
+    // added up here instead, once per cell (as whole numbers, exactly as before).
+    const sumMass = Fn(() => {
+      const cell = cellBuffer.element(instanceIndex);
+      const count = (kind: string): N => atomicLoad(cell.get(kind));
+      massBuffer.element(instanceIndex).assign(decode(count('water').add(count('sand')).add(count('body'))));
+    })().compute(cellCount).setName('sumMass');
 
     // ---- 2. grid update: momentum -> velocity, walls -------------------------------------
 
     const updateGrid = Fn(() => {
       const cell = cellBuffer.element(instanceIndex);
-      const mass = decode(atomicLoad(cell.get('mass'))).toConst();
+      const mass = massBuffer.element(instanceIndex).toConst();
       If(mass.lessThanEqual(0), () => {
         // Empty cells must still be written, or last step's velocity would linger.
         cellBufferFloat.element(instanceIndex).assign(vec4(0));
@@ -582,7 +598,7 @@ export class FluidSolver {
           atomicAdd(cell.get('x'), encode(velContrib.x));
           atomicAdd(cell.get('y'), encode(velContrib.y));
           atomicAdd(cell.get('z'), encode(velContrib.z));
-          atomicAdd(cell.get('mass'), encode(massContrib));
+          if (solid) atomicAdd(cell.get('body'), encode(massContrib));
           if (granular) {
             atomicAdd(cell.get('sand'), encode(massContrib));
             atomicAdd(cell.get('damp'), encode(massContrib.mul(wetness)));
@@ -607,8 +623,7 @@ export class FluidSolver {
         forEachNeighbour(({ gx, gy, gz }) => {
           const weight = weights.element(gx).x.mul(weights.element(gy).y).mul(weights.element(gz).z);
           const cellX = cellIndex.add(ivec3(gx, gy, gz)).toConst();
-          const cell = cellBuffer.element(cellPointer(cellX));
-          density.addAssign(decode(atomicLoad(cell.get('mass'))).mul(weight));
+          density.addAssign(massBuffer.element(cellPointer(cellX)).mul(weight));
         });
 
         const volume = float(1).div(density);
@@ -1107,6 +1122,7 @@ export class FluidSolver {
     this.kernels = [
       clearGrid,
       ...[water?.p2g1, sand?.p2g1, bodies?.p2g1].filter(Boolean),
+      sumMass,
       ...[water?.p2g2, sand?.p2g2, bodies?.p2g2].filter(Boolean),
       updateGrid,
       ...[water?.g2p, sand?.g2p, bodies?.g2p].filter(Boolean),
