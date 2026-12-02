@@ -145,6 +145,8 @@ const IMPACT_DRAG = 90;
  * while the box is turning, when the sand under it may be falling away with it.)
  */
 const BEARING_DRAG = 40;
+/** How hard (per second, times how grounded it is) a body on the floor has its motion away from the floor damped: see "Floor" in touch. */
+const FLOOR_REBOUND_DRAG = 60;
 const BEARING_TURN = 3;
 const BEARING_AFTER = 0.3;
 const BEARING_IN_SAND = [0.05, 0.25];
@@ -534,6 +536,8 @@ export class RigidBodies {
     let wet = 0;
     let weightSum = 0;
     let buried = 0;
+    // Points touching a wall that gravity presses the body against (not sand): see Floor below.
+    let onWall = 0;
     const add = (nx: number, ny: number, nz: number, share: number, friction: number): void => {
       const c = found * 8;
       contacts[c] = p.x; contacts[c + 1] = p.y; contacts[c + 2] = p.z;
@@ -553,12 +557,14 @@ export class RigidBodies {
       const x = state.position.x + p.x, y = state.position.y + p.y, z = state.position.z + p.z;
 
       // Walls that gravity presses the body against.
+      const walls = found;
       if (down.x < -0.1 && x < this.lower.x + WALL_TOUCH) add(1, 0, 0, -down.x, WALL_FRICTION);
       else if (down.x > 0.1 && x > this.upper.x - WALL_TOUCH) add(-1, 0, 0, down.x, WALL_FRICTION);
       if (down.y < -0.1 && y < this.lower.y + WALL_TOUCH) add(0, 1, 0, -down.y, WALL_FRICTION);
       else if (down.y > 0.1 && y > this.upper.y - WALL_TOUCH) add(0, -1, 0, down.y, WALL_FRICTION);
       if (down.z < -0.1 && z < this.lower.z + WALL_TOUCH) add(0, 0, 1, -down.z, WALL_FRICTION);
       else if (down.z > 0.1 && z > this.upper.z - WALL_TOUCH) add(0, 0, -1, down.z, WALL_FRICTION);
+      if (found > walls) onWall++;
 
       // Sand it is lying on or in.
       const sand = data[o + O_SAND];
@@ -619,6 +625,17 @@ export class RigidBodies {
       const bearing = THREE.MathUtils.smoothstep(state.inSand, BEARING_IN_SAND[0], BEARING_IN_SAND[1]);
       const sinking = Math.max(0, state.velocity.dot(down));
       state.velocity.addScaledVector(down, -sinking * (1 - Math.exp(-BEARING_DRAG * bearing * seconds)));
+    }
+
+    // Floor. A body lying on the floor (or a wall it is pressed against) under water was kicked
+    // back up off it, a few cells a second every few frames, by its own push and the water
+    // squeezed under it: a stone on the bottom hovered and bobbed up to a cell off the floor and
+    // never came to rest. A stone does not bounce on the bottom, so a grounded body touching the
+    // floor has its motion away from it damped. (Not sand, which may really lift a stone: shaken
+    // stones work their way up. Not a body the water carries, which is not grounded.)
+    if (onGround && onWall > 0) {
+      const rising = Math.max(0, -state.velocity.dot(down));
+      state.velocity.addScaledVector(down, rising * (1 - Math.exp(-FLOOR_REBOUND_DRAG * grounded * seconds)));
     }
 
     // Afloat: turn the face (the body's own +z) towards the glass (the box's +z).
