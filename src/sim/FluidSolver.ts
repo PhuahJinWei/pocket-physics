@@ -15,7 +15,7 @@ import {
   instancedArray, instanceIndex, uniform, attribute, struct, array,
   float, int, ivec3, vec3, vec4, mat3,
   atomicStore, atomicAdd, atomicLoad,
-  abs, max, min, pow, clamp, mix, select, smoothstep, step, exp, dot, fract, sin,
+  abs, max, min, pow, clamp, mix, select, smoothstep, step, exp, dot, fract, sin, floor,
 } from 'three/tsl';
 
 // TSL node types are deliberately loose here: the node graph is checked by the
@@ -132,6 +132,25 @@ const SAND_GRAVITY_SCALE = 1.8;
 // (6 left sand stirred up through the water for seconds after a flip or a shake, the bed swollen
 // to twice its height and the water hidden in it.)
 const SAND_SINKS_AT_MOST = 14;
+/**
+ * How much grains differ from one another in a moving mass (as a share, either way): in
+ * friction, and in how fast they sink in water. With every grain alike, an upturned bed fell
+ * through the water as one crisp slab and dry sand slid and fell like dough.
+ */
+const GRAINS_DIFFER = 0.4;
+/** ...which comes in for grains moving faster than this (cells per second), fully from the second. */
+const GRAINS_DIFFER_FROM = [4, 15];
+/**
+ * Hanging (see the kernel): a wall counts as overhead when "up" points at it this much (the
+ * cosine of the angle from straight up); sand within HANG_REACH cells of it clings for up to
+ * HANG_SECONDS (of the box's time) after it came overhead, the reach differing between chunks
+ * HANG_CHUNK cells across. (Longer, testers saw a crust stuck to the lid and a stone hanging
+ * in mid-air with it.)
+ */
+const HANG_OVERHEAD = 0.7;
+const HANG_REACH = 7;
+const HANG_SECONDS = 0.4;
+const HANG_CHUNK = 3;
 const SAND_SINK_GRIP = 30;
 /** Share of the pressed-sand hold that dry sand has (damp sand has all of it). */
 const DRY_HOLD = 0.15;
@@ -349,6 +368,12 @@ export class FluidSolver {
   private readonly settledDown = new THREE.Vector3();
   private hasSettled = false;
   private stirredFor = 0;
+  /**
+   * How long (seconds of the box's time) each wall has been overhead: the walls at the low end
+   * of x, y and z, then those at the high end. 0 for a wall that is not overhead. (See "Hanging".)
+   */
+  private readonly overheadLow = uniform(new THREE.Vector3());
+  private readonly overheadHigh = uniform(new THREE.Vector3());
   private pressedAsPit = 1;
   private hasPressed = false;
   private readonly down = new THREE.Vector3();
@@ -875,7 +900,14 @@ export class FluidSolver {
             // keeps only a fraction of this hold, and its dent slumps to a bowl (which stays,
             // because the squashed sand under it takes up less room).
             .mul(mix(DRY_HOLD, 1.0, smoothstep(0.2, 0.7, particle.get('wet'))));
-          const friction = this.sandFriction.mul(mix(1.0, WALL_SLIP, onFloor));
+          // Real grains differ in size and shape, so in a moving mass some drag and some run
+          // ahead. Each grain has a share of its own (steady, 0 to 1), which sets how much more or
+          // less friction it feels while it is moving. Alike, they kept a slide or a fall in one
+          // even slab, like dough; this way it draws out into streams. (Not at rest, where it
+          // would only change the slopes sand stands at.)
+          const ownSize = fract(sin(float(instanceIndex).mul(78.233)).mul(24634.6345)).toConst('ownSize');
+          const unlike = ownSize.sub(0.5).mul(2).mul(smoothstep(GRAINS_DIFFER_FROM[0], GRAINS_DIFFER_FROM[1], velocity.length()));
+          const friction = this.sandFriction.mul(mix(1.0, WALL_SLIP, onFloor)).mul(float(1).add(unlike.mul(GRAINS_DIFFER)));
           // Sand and water in the same cell move as one, so where a grain has water round it (the
           // face of an under-water heap) the push that should start it sliding is shared out
           // with that water and arrives diluted. Friction has to be diluted by the same share,
@@ -897,7 +929,31 @@ export class FluidSolver {
           // this, sand stirred into the water would hang there almost indefinitely. It is a slip
           // of the grain's position only (not its momentum), so the grain passes down through
           // the water instead of dragging the water down with it.
-          slip.assign(up.negate().mul(this.sandSinkSpeed).mul(wet).mul(float(1).sub(resting)).mul(weighted));
+          // Hanging. Sand packed against a wall that has just come to be overhead (the box turned
+          // over quickly) clings to it for a moment, and lets go unevenly: in chunks, the sand
+          // furthest from the wall first and the sand right against it last, so it comes away
+          // in lumps and then rains off in streams. Every grain let go at once and the whole bed
+          // fell as one even slab. (Turned slowly, sand slides off a wall long before the wall is
+          // overhead, so this does not hold up sand that should have slid.)
+          const chunk: N = (floor as N)(position.div(HANG_CHUNK));
+          const chunkShare = fract(sin(dot(chunk, vec3(12.9898, 78.233, 37.719))).mul(43758.5453));
+          const reach = mix(HANG_REACH * 0.35, HANG_REACH, chunkShare);
+          const packedHere = smoothstep(this.restDensity.mul(0.6), this.restDensity.mul(0.9), sandNear);
+          const hanging = float(0).toVar('hanging');
+          for (const axis of ['x', 'y', 'z'] as const) {
+            const toLow = position[axis].sub(gridMin[axis]);
+            const toHigh = gridMax[axis].sub(position[axis]);
+            const gap = select(up[axis].greaterThan(0), toHigh, toLow);
+            const since = select(up[axis].greaterThan(0), this.overheadHigh[axis], this.overheadLow[axis]);
+            const near = clamp(float(1).sub(gap.div(reach)), 0, 1);
+            const holdFor = near.mul(HANG_SECONDS).mul(mix(0.5, 1.0, ownSize));
+            hanging.assign(max(hanging, float(1).sub(smoothstep(holdFor.mul(0.7), holdFor, since)).mul(since.greaterThan(0).select(1.0, 0.0)).mul(near.greaterThan(0).select(1.0, 0.0))));
+          }
+          velocity.mulAssign(float(1).sub(hanging.mul(packedHere)));
+
+          // (Larger grains sink faster: see ownSize.)
+          const sinksAtMost = mix(SAND_SINKS_AT_MOST * (1 - GRAINS_DIFFER), SAND_SINKS_AT_MOST * (1 + GRAINS_DIFFER), ownSize);
+          slip.assign(up.negate().mul(this.sandSinkSpeed).mul(mix(1 - GRAINS_DIFFER, 1 + GRAINS_DIFFER, ownSize)).mul(wet).mul(float(1).sub(resting)).mul(weighted));
 
           // ...and no faster than sand sinks in water. Sand and water share one velocity here,
           // so a bed of sand in an upturned box dropped through the water as one slab, as fast
@@ -909,7 +965,7 @@ export class FluidSolver {
           // under water is not sinking at all, so it is not touched.)
           const inWater = clamp(waterNear.div(this.restDensity.mul(0.5)), 0, 1).mul(weighted).toConst('inWater');
           const sinking = dot(velocity, up.negate());
-          const excess = max(sinking.sub(SAND_SINKS_AT_MOST), 0);
+          const excess = max(sinking.sub(sinksAtMost), 0);
           velocity.subAssign(up.negate().mul(excess.mul(inWater).mul(float(1).sub(exp(float(-SAND_SINK_GRIP).mul(this.dt))))));
           const suspended = float(1).sub(resting).mul(inWater).toConst('suspended');
 
@@ -1096,6 +1152,14 @@ export class FluidSolver {
     const pull = this.gravity.value.length();
     if (pull < MIN_PULL_FOR_DOWN) return;
     this.sleepDown.copy(this.gravity.value).divideScalar(pull);
+    // How long each wall has been overhead (see HANG_OVERHEAD).
+    const low = this.overheadLow.value;
+    const high = this.overheadHigh.value;
+    for (const axis of ['x', 'y', 'z'] as const) {
+      const upward = -this.sleepDown[axis];
+      low[axis] = upward < -HANG_OVERHEAD ? low[axis] + seconds : 0;
+      high[axis] = upward > HANG_OVERHEAD ? high[axis] + seconds : 0;
+    }
     if (!this.hasSettled) {
       this.settledDown.copy(this.sleepDown);
       this.hasSettled = true;

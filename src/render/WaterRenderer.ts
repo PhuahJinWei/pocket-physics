@@ -213,7 +213,8 @@ const SAND_UNDER_WATER_DEEPEST = 1.3;
 const MURK_FROM = [1.0, 2.6];
 const MURK_UNTIL = [3.2, 4.2];
 const MURK_COLOUR = [0.36, 0.31, 0.22];
-const MURK_MOST = 0.45;
+// (0.45 read as milk.)
+const MURK_MOST = 0.3;
 /** How bright the mirrored inside of the box is, as a share of its walls' colour: low down, and overhead. */
 const INTERIOR_MIRRORED = [0.7, 1.15];
 /** Beads of water on the glass (see beadsOnGlass): pattern cells down the screen's height. */

@@ -55,12 +55,26 @@ const FLYING_SPEED = [20, 50];
 const FLYING_THIN = 0.45;
 /** How much less sand suspended in water counts in the "amount" buffer (see the solver's `loose`). */
 const SUSPENDED_THIN = 0.7;
+/**
+ * Only suspended sand slower than this (cells per second; fully below the first value, not at
+ * all above the second) clouds the water (see hazeAt). Real sand sinking through water leaves
+ * hardly any haze; only stirred-up sand lingering in it does. Fed by every falling clump, the
+ * haze drew pale, smooth ribbons round the sand, like milk or smoke in the water.
+ */
+const HAZE_BELOW_SPEED = [3, 8];
 const BLOB_FALLOFF = 3.2;
 /**
  * How the amount of sand turns into how many grains are drawn: none below the first value,
  * all of them from the second. One lone particle reads about 1 at its centre.
  */
 const SPARSE = [0.3, 2.2];
+/**
+ * The same for sand in flight. A packed bed reads about 38 (a box's depth of sand), a falling
+ * mass about 20, a stream raining off it a few. Drawn solid from 2.2 like resting sand, all of
+ * it was one opaque sheet; this way a stream reads as falling grains and only the dense core
+ * of a falling lump stays solid.
+ */
+const SPARSE_FLYING = [3, 24];
 /** Only gaps this thoroughly ringed by sand are smoothed shut, so a finger hole stays open. */
 const HOLE_FILL_ABOVE = 0.85;
 /**
@@ -86,6 +100,14 @@ const EDGE_SHADE = 0.78;
 /** How much steeper than measured the sand's slopes are lit as. */
 const RELIEF_STEEPEN = 1.6;
 const RISE_SHINE = 0.4;
+/**
+ * Hollows and rises are only shaded where this much sand is seen (see the "amount" buffer: a
+ * bed a box deep reads about 38), none below the first value, all from the second. They are
+ * for dents in a bed; on sand that is partly gone (a crust peeling off the lid, a sheet thinning
+ * as it falls) they came out as soft brown stains. (Finger dents have their own shading, the
+ * DentLayer, which this does not touch; from 6 the stains came back.)
+ */
+const RELIEF_AMOUNT = [12, 24];
 /**
  * Sand in flight is drawn as a shower of grains, not as a surface. Above the first share of
  * flying sand (0 to 1) the shading that belongs to a surface (which way it faces, hollows and
@@ -113,6 +135,15 @@ const SHOWER_BUNCH = [0.36, 0.62];
 const SHOWER_ON = new URLSearchParams(location.search).get('shower') !== '0';
 /** Size of one drawn grain, in CSS pixels. */
 const GRAIN_PIXELS = 1.4;
+/**
+ * Sand moving faster than this (cells per second of the box's time) has its grains carried
+ * along by the particles, none below the first value, all from the second. Still sand keeps a
+ * crisp speckle fixed to the screen; moving sand drawn that way slid like a cut-out over a
+ * still pattern, so a pour or a slide read as one smooth lump of dough.
+ */
+const CARRIED_FROM = [1.5, 6];
+/** Steps in which the share of carried grains is stored (see the distance pass). */
+const CARRIED_STEPS = 8;
 
 export class SandRenderer {
   /** The sand itself. Add this to the scene; call `prepare` every frame before drawing the scene. */
@@ -183,6 +214,8 @@ export class SandRenderer {
     const vWet: N = varying(particle.get('wet'));
     const vFlying: N = varying(smoothstep(FLYING_SPEED[0], FLYING_SPEED[1], length(particle.get('velocity'))));
     const vLoose: N = varying(particle.get('loose'));
+    const vLingering: N = varying(particle.get('loose').mul(float(1).sub(smoothstep(HAZE_BELOW_SPEED[0], HAZE_BELOW_SPEED[1], length(particle.get('velocity'))))));
+    const vCarried: N = varying(smoothstep(CARRIED_FROM[0], CARRIED_FROM[1], length(particle.get('velocity'))));
 
     const geometry = new THREE.PlaneGeometry(2, 2);
     /** A camera-facing square of the given radius around each particle. */
@@ -201,7 +234,14 @@ export class SandRenderer {
     })();
     // Red: distance in front of the camera, in cells (zero means "no sand here").
     // Green and blue: the particle's shade and wetness.
-    distanceMaterial.fragmentNode = vec4(ballViewZ.negate(), vShade, vWet, 1);
+    // Alpha: a grain pattern of the particle's own, fixed to it, so that it travels with the
+    // sand (a random number per grain-sized patch of the ball, plus whole steps saying how much
+    // the particle is moving: see CARRIED_FROM). Only this unsmoothed pass has it.
+    const grainsAcross = this.texelsPerCell.div(this.grainSize.mul(BUFFER_SCALE)).mul(PARTICLE_RADIUS);
+    const ownPatch = floor(vCorner.mul(grainsAcross)).add(vShade.mul(517));
+    const ownGrain = fract(sin(dot(ownPatch, vec2(12.9898, 78.233))).mul(43758.5453)).mul(0.999);
+    const carriedSteps = floor(vCarried.mul(CARRIED_STEPS - 1).add(0.5));
+    distanceMaterial.fragmentNode = vec4(ballViewZ.negate(), vShade, vWet, carriedSteps.add(ownGrain));
     distanceMaterial.depthNode = viewZToPerspectiveDepth(ballViewZ, cameraNear, cameraFar);
 
     this.distanceMesh = new THREE.Mesh(geometry, distanceMaterial);
@@ -220,7 +260,7 @@ export class SandRenderer {
       const blob = exp(r2.mul(-BLOB_FALLOFF));
       // (Blue: how much of it is suspended in water. Such sand counts for less too, so it is
       // drawn as a scatter of grains, and the water takes it up as a haze: see hazeAt.)
-      return vec4(blob.mul(float(1).sub(vFlying.mul(FLYING_THIN))).mul(float(1).sub(vLoose.mul(SUSPENDED_THIN))), blob.mul(vFlying), blob.mul(vLoose), 1);
+      return vec4(blob.mul(float(1).sub(vFlying.mul(FLYING_THIN))).mul(float(1).sub(vLoose.mul(SUSPENDED_THIN))), blob.mul(vFlying), blob.mul(vLingering), 1);
     })();
     amountMaterial.blending = THREE.AdditiveBlending;
     amountMaterial.transparent = true;
@@ -285,9 +325,9 @@ export class SandRenderer {
    */
   hazeAt(coord: N): N {
     const amounts: N = texture(this.amountTarget.texture, coord);
-    // (Only sand in flight or suspended: counting all of it, the edge of a resting bed had a
-    // grey-white halo.)
-    return amounts.g.add(amounts.b);
+    // (Only sand lingering in the water: counting all of it, the edge of a resting bed had a
+    // grey-white halo, and counting sand in flight, every falling clump trailed pale ribbons.)
+    return amounts.b;
   }
 
   maskAt(coord: N, distance: N): N {
@@ -461,9 +501,14 @@ export class SandRenderer {
       const inGrains = screenCoordinate.xy.div(this.grainSize);
       const streak = vec2(dot(inGrains, vec2(down.y, down.x.negate())), dot(inGrains, down).sub(this.fallen).div(SHOWER_STREAK));
       const patch = floor(select(flying.greaterThan(SHOWER_STREAKS_FROM), streak, inGrains));
-      const grain = fract(sin(dot(patch, vec2(12.9898, 78.233))).mul(43758.5453)).toVar();
-      const grainB = fract(sin(dot(patch, vec2(39.3468, 11.1351))).mul(24634.6345)).toVar();
-      const pick = fract(sin(dot(patch, vec2(27.6193, 57.5831))).mul(35871.2731));
+      const screenGrain = fract(sin(dot(patch, vec2(12.9898, 78.233))).mul(43758.5453));
+      // On moving sand the grains are the ones carried by the particles (see the distance pass),
+      // so the speckle flows with a pour or a slide, and sand shearing past sand can be seen.
+      const own = texture(this.distanceTarget.texture, screenUV).a;
+      const carried = floor(own).greaterThanEqual(CARRIED_STEPS / 2);
+      const grain = select(carried, fract(own), screenGrain).toVar();
+      const grainB = select(carried, fract(grain.mul(91.17)), fract(sin(dot(patch, vec2(39.3468, 11.1351))).mul(24634.6345))).toVar();
+      const pick = select(carried, fract(grain.mul(53.71)), fract(sin(dot(patch, vec2(27.6193, 57.5831))).mul(35871.2731)));
 
       // How solid the sand is here: 1 in a body of sand, less where there is only a little.
       // That share of the grains is drawn and the rest are left out.
@@ -474,7 +519,7 @@ export class SandRenderer {
       // The particles' own random shade, which travels with them, picks the thin places, so the
       // falling mass is ragged and seen through in patches instead of one flat sheet.
       const bunched = mix(1.0, mix(SHOWER_THIN, 1.0, smoothstep(SHOWER_BUNCH[0], SHOWER_BUNCH[1], shade)), flying);
-      const solidity = smoothstep(SPARSE[0], SPARSE[1], amount).mul(bunched).toVar();
+      const solidity = smoothstep(mix(SPARSE[0], SPARSE_FLYING[0], flying), mix(SPARSE[1], SPARSE_FLYING[1], flying), amount).mul(bunched).toVar();
       Discard(surface.a.lessThan(0.5).or(pick.greaterThanEqual(solidity)));
 
       // Cut the sand off at the side walls. Doing it here, on the smoothed surface, gives a
@@ -530,7 +575,10 @@ export class SandRenderer {
       // (Never darker than half: at the rim of a body of sand the hollow reading runs away, and unchecked it painted black bands there.)
       const depthShade = max(float(1).sub(max(relief, 0).mul(HOLLOW_SHADE)), 0.5).add(min(max(relief.negate(), 0).mul(RISE_SHINE), 0.3));
 
-      const shaped = mix(float(1), depthShade.mul(edgeShade), surfaceLike);
+      // (Nor on moving sand, where the measured hollows come and go from frame to frame and read
+      // as dark stains passing through the sand.)
+      const reliefShown = smoothstep(RELIEF_AMOUNT[0], RELIEF_AMOUNT[1], amount).mul(select(carried, 0.0, 1.0));
+      const shaped = mix(float(1), mix(float(1), depthShade, reliefShown).mul(edgeShade), surfaceLike);
       return vec4(colour.mul(light).mul(mottle).mul(shaped).mul(dentShade), 1);
     })();
 
