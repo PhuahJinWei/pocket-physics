@@ -225,6 +225,11 @@ const REBOUND_FROM = [1.4, 1.8];
  * twice real time, this leaves a slosh about two seconds (more, and testers called the water
  * dead within a second; none, about three).
  */
+/**
+ * See the solver's fastDrag. (0.015 still threw 15% of the water back; 0.03 left almost no
+ * splash at all and slowed the fall. At this, a sideways slosh keeps four fifths of its swing.)
+ */
+const FAST_DRAG = 0.025;
 const SLOSH_DAMPING = 0.5;
 const SLOSH_WITHIN = [0.6, 0.9];
 /** A thick liquid's drag fades in between these amounts of liquid around a particle (in rest densities): none for a lone drop, all of it inside a body of liquid. */
@@ -299,6 +304,8 @@ export class FluidSolver {
   readonly adhesion = uniform(0);
   /** Damping (per second) of squeezed liquid moving against gravity: see "Rebound" in the kernel. */
   readonly reboundDamping = uniform(REBOUND_DAMPING);
+  /** Drag on fast liquid, per cell travelled: see "Fast water" in the kernel. */
+  readonly fastDrag = uniform(FAST_DRAG);
   /** Damping (per second) of a body of liquid's sideways motion: see "Slosh" in the kernel. */
   readonly sloshDamping = uniform(SLOSH_DAMPING);
   /**
@@ -893,6 +900,13 @@ export class FluidSolver {
           const squeezed = smoothstep(REBOUND_FROM[0], REBOUND_FROM[1], waterNear.add(sandNear).div(this.restDensity));
           const rising = max(dot(velocity, up), 0);
           velocity.subAssign(up.mul(rising.mul(squeezed).mul(float(1).sub(exp(this.reboundDamping.mul(this.dt).negate())))));
+
+          // Fast water is held back, the harder the faster it goes (by the square of its speed,
+          // like the drag of the air and the walls). Without it, water in an upturned box hit the
+          // far end at full speed and a quarter of it was thrown back, some of it right across
+          // the box at 370 cells a second: a splash far beyond what a pocket box of water makes.
+          // A slosh, at a few tens of cells a second, hardly feels it.
+          velocity.divAssign(float(1).add(velocity.length().mul(this.fastDrag).mul(this.dt)));
         }
         // How much friction lets through (sand only), and a slip added to the position alone:
         // loose sand sinking through water, or water working its way up out of sand.

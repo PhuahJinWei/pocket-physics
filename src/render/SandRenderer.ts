@@ -52,7 +52,8 @@ const BLOB_RADIUS = 1.6;
 /** Sand moving this fast (cells per second) is in flight: not at all below the first, fully from the second. */
 const FLYING_SPEED = [20, 50];
 /** How much less sand in flight counts towards "how much sand is here". */
-const FLYING_THIN = 0.45;
+// (0.45 was part of what turned a falling bed to dust: see SPARSE_FLYING.)
+const FLYING_THIN = 0.3;
 /** How much wet sand counts as in flight, as a share (see vFlying). */
 const WET_FLYING = 0.5;
 /** How much less sand suspended in water counts in the "amount" buffer (see the solver's `loose`). */
@@ -71,12 +72,15 @@ const BLOB_FALLOFF = 3.2;
  */
 const SPARSE = [0.3, 2.2];
 /**
- * The same for sand in flight. A packed bed reads about 38 (a box's depth of sand), a falling
- * mass about 20, a stream raining off it a few. Drawn solid from 2.2 like resting sand, all of
- * it was one opaque sheet; this way a stream reads as falling grains and only the dense core
- * of a falling lump stays solid.
+ * The same for sand in flight. A packed bed reads about 38 (a box's depth of sand), a bed
+ * turned over and stretched down the whole box about 12 in the middle and 4 to 8 at its thin
+ * edges, a stream raining off it a few. Drawn solid from 2.2 like resting sand, all of it was
+ * one opaque sheet. But at [3, 24] a falling bed drew only two grains in five in its middle and
+ * one in five elsewhere: fine dust, as if most of the sand had vanished on the way down. Real
+ * grains are tiny, and a falling mass a few grains deep hides what is behind it. So the body
+ * of a falling mass is solid, and only its thin edges and stray streams break into grains.
  */
-const SPARSE_FLYING = [3, 24];
+const SPARSE_FLYING = [5, 22];
 /** Only gaps this thoroughly ringed by sand are smoothed shut, so a finger hole stays open. */
 const HOLE_FILL_ABOVE = 0.85;
 /**
