@@ -40,6 +40,15 @@ const MIN_TAP_DEPTH = 0.7;
 const TAP_WIDTH = 0.5;
 const FILL_OUT_SECONDS = 0.4;
 /**
+ * A touch presses for at least this long (seconds), however quickly the finger lifts: a gentle
+ * tap is a brief press of the fingertip, not a jab. As a jab (in at half width and straight back
+ * out) it left no mark in sand unless the phone was tipped well back: held at a usual angle the
+ * sand ran back into the narrow hole, while a press held for half a second left a clear pit.
+ * (Not for a touch that has hold of a figure, which lets go at once, or a swipe. In water it
+ * lifts the surface by about a fifth of a cell more than the jab did.)
+ */
+const MIN_PRESS = 0.3;
+/**
  * Grabbing. A touch that lands on a figure (within this share of its radius, seen from the
  * front) takes hold of it: the figure then goes where the finger goes, at the distance behind
  * the glass it was picked up at, until the finger lifts.
@@ -123,6 +132,8 @@ interface Finger {
   grabTrail: { t: number; p: THREE.Vector3 }[];
   /** Seconds since the touch began, counting every frame (unlike `age`). */
   clock: number;
+  /** A lifted tap still presses until `clock` reaches this (see MIN_PRESS); 0 for none. */
+  pressUntil: number;
   /** False until the first frame has looked for a figure under the touch. */
   looked: boolean;
   /** Ripple events not yet sent: the touch-down and the lift each fire once. */
@@ -188,7 +199,8 @@ export class Fingers {
       }
 
       // Push in while held (and until a tap has gone deep enough), pull out once lifted.
-      const held = finger.pointerId !== null;
+      // (A quick tap counts as held for a moment after it lifts: see MIN_PRESS.)
+      const held = finger.pointerId !== null || (finger.grab === null && finger.clock < finger.pressUntil);
       // (Only time spent touching counts: a tap stays narrow while it finishes its push and lifts.)
       if (held) finger.age += dt;
       const before = finger.depth;
@@ -339,6 +351,7 @@ export class Fingers {
       grabAlong: 0,
       grabTrail: [],
       clock: 0,
+      pressUntil: 0,
       looked: false,
       touchPending: true,
       liftPending: false,
@@ -362,6 +375,7 @@ export class Fingers {
       // travelled is a swipe: it lifts from wherever it has got to. (It used to finish its
       // push after lifting, and left a deep pit at the end of every fast swipe.)
       if (finger.ndc.distanceTo(finger.startedAt) > SWIPE_TRAVEL) finger.deepEnough = true;
+      else finger.pressUntil = MIN_PRESS;
     }
   };
 

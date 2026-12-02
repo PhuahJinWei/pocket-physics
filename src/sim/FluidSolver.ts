@@ -221,16 +221,16 @@ const REBOUND_DAMPING = 60;
 const REBOUND_FROM = [1.4, 1.8];
 /**
  * Damping of sloshing (see sloshDamping), and the amount of water around (in rest densities)
- * over which it comes in: none for spray, all of it in a body of water. With the box's clock at
- * twice real time, this leaves a slosh about two seconds (more, and testers called the water
- * dead within a second; none, about three).
+ * over which it comes in: none for spray, all of it in a body of water. (0.5, with the settling
+ * below, left a slosh only a second and a half of real time, two swings, and the user saw the
+ * water stop dead the moment the box was held still. Now about four, six swings.)
  */
 /**
  * See the solver's fastDrag. (0.015 still threw 15% of the water back; 0.03 left almost no
  * splash at all and slowed the fall. At this, a sideways slosh keeps four fifths of its swing.)
  */
 const FAST_DRAG = 0.025;
-const SLOSH_DAMPING = 0.5;
+const SLOSH_DAMPING = 0.2;
 const SLOSH_WITHIN = [0.6, 0.9];
 
 export interface SolverOptions {
@@ -265,13 +265,22 @@ export class FluidSolver {
   readonly restDensity = uniform(1.5);
   readonly viscosity = uniform(0.1);
 
-  /** Damping rate (per second) for water moving slower than `restSpeed`. */
+  /** Damping rate (per second) for sand and bodies moving slower than `restSpeed`. */
   readonly restDamping = uniform(6);
   /** Damping rate (per second) for water moving faster than `flowSpeed`. */
   readonly flowDamping = uniform(0.15);
-  /** Speeds in cells per second between which damping fades from rest to flow. */
+  /** Speeds in cells per second between which damping fades from rest to flow (sand and bodies). */
   readonly restSpeed = uniform(1.5);
   readonly flowSpeed = uniform(9);
+  /**
+   * The same three for water, its own: with the ones above a gentle slosh (a few cells a
+   * second) was damped about nine times a second of real time, and stopped within a swing or
+   * two. Now motion from 3 cells a second is barely damped, and only the last creep, below 0.8,
+   * is damped hard (harder than before: still water settles stiller than it did).
+   */
+  readonly waterRestDamping = uniform(12);
+  readonly waterRestSpeed = uniform(0.8);
+  readonly waterFlowSpeed = uniform(3);
   /** Particles slower than `sleepSpeed` (cells per second) stay put; by `wakeSpeed` they move freely. */
   readonly sleepSpeed = uniform(1.5);
   readonly wakeSpeed = uniform(3.5);
@@ -791,7 +800,9 @@ export class FluidSolver {
         // water the grid velocity holds the pressure push that cancels this step's gravity, so
         // only the sum of the two is the water's real motion.
         const speed = velocity.length();
-        const damping: N = mix(this.restDamping, granular ? this.sandFlowDamping : this.flowDamping, smoothstep(this.restSpeed, this.flowSpeed, speed)).toVar('damping');
+        const liquid = !granular && !solid;
+        const damping: N = mix(liquid ? this.waterRestDamping : this.restDamping, granular ? this.sandFlowDamping : this.flowDamping,
+          smoothstep(liquid ? this.waterRestSpeed : this.restSpeed, liquid ? this.waterFlowSpeed : this.flowSpeed, speed)).toVar('damping');
         const keep = exp(damping.mul(this.dt).negate()).toConst('keep');
         velocity.mulAssign(keep);
         if (!solid && !granular) {
