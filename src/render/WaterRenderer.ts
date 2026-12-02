@@ -24,7 +24,7 @@ const {
   float, vec2, vec3, vec4,
   cameraProjectionMatrix, cameraViewMatrix, cameraPosition, cameraNear, cameraFar, positionGeometry,
   viewZToPerspectiveDepth, perspectiveDepthToViewZ, positionWorld, normalWorld,
-  abs, clamp, cross, dot, exp, fract, length, max, min, mix, normalize, pow, reflect, sin, smoothstep, sqrt,
+  abs, clamp, cross, dot, exp, floor, fract, length, max, min, mix, normalize, pow, reflect, sin, smoothstep, sqrt,
 } = TSL as N;
 
 /** Fluid buffers are rendered at this fraction of the canvas resolution (`?scale=` overrides). */
@@ -63,7 +63,8 @@ const SPRAY_DOTS = 3;
 const SPRAY_SPREAD = 0.42;
 const SPRAY_DOT = [0.06, 0.17];
 /** Share of loose particles drawn as spray. */
-const SPRAY_SHARE = 0.75;
+// (0.75, and 0.9 opacity below: after a slosh hundreds of bright clusters read as a snow globe.)
+const SPRAY_SHARE = 0.45;
 /**
  * A cluster in flight is drawn out along its path by this many seconds' worth of travel (up to
  * SPRAY_DRAWN_MOST cells), and each droplet in it by SPRAY_DOT_SMEAR of that, but never to more
@@ -79,7 +80,7 @@ const SPRAY_DOT_LONGEST = 2.2;
  */
 const SPRAY_SHADE = [0.2, 0.52, 0.8];
 const SPRAY_BODY = 0.5;
-const SPRAY_OPACITY = 0.9;
+const SPRAY_OPACITY = 0.65;
 /**
  * A loose drop touching sand soaks in and is not drawn: `wet` (how far inside sand a water
  * particle is) over which it goes. (Left in, drops sat on a sand slope like beads on a string.)
@@ -182,7 +183,8 @@ const LENS_GLINT = [260, 1.3];
  * first of these counts as none, and only one above the second counts in full. Waves bend what
  * is seen through them; a resting surface only shifts it.
  */
-const BEND_FROM = [0.1, 0.3];
+// ([0.1, 0.3] left the band of still water seen from just above a blotchy grey.)
+const BEND_FROM = [0.18, 0.42];
 /** The water's outline is this wide a band of the coverage reading: wide enough to be smooth, not stepped. */
 const OUTLINE = [0.34, 0.66];
 /** How strongly the fine ripples tilt the water surface. */
@@ -204,6 +206,30 @@ const SAND_UNDER_WATER_LIFT = 1.1;
 const SAND_UNDER_WATER_CLEAR = 0.28;
 /** However deep the water, sand under it is never tinted more than this much water would (it went near-black). */
 const SAND_UNDER_WATER_DEEPEST = 1.3;
+
+/** Cloudy water (see sandHaze): the sand amount over which haze comes in, and over which it gives way to sand drawn as a bed; its colour and the most it covers. */
+// (From 0.15, a single clump made a soft beige disc of haze in the water.)
+// (From 0.5, grains lifting off the surface of a bed under water gave it a pale glowing rim.)
+const MURK_FROM = [1.0, 2.6];
+const MURK_UNTIL = [3.2, 4.2];
+const MURK_COLOUR = [0.36, 0.31, 0.22];
+const MURK_MOST = 0.45;
+/** How bright the mirrored inside of the box is, as a share of its walls' colour: low down, and overhead. */
+const INTERIOR_MIRRORED = [0.7, 1.15];
+/** Beads of water on the glass (see beadsOnGlass): pattern cells down the screen's height. */
+const BEADS_DOWN = 80;
+/** Bead size, as a share of a pattern cell (radius), smallest and largest. */
+const BEAD_SIZE = [0.14, 0.36];
+/** The share of pattern cells holding a bead, where water is scarcest and where it is most plentiful. */
+const BEAD_SHARE = [0.25, 0.7];
+/** Thickness (thickness-buffer units) over which beads go from scarce to plentiful. */
+const BEADS_FROM = [0.3, 3];
+/** How far (screen fractions of the height) a bead's lens shifts what is seen through it, at its edge. */
+const BEAD_LENS = 0.004;
+/** How dark a bead's rim is on the side away from the light, and how bright its spot towards it. */
+const BEAD_RIM_DARK = 0.55;
+// (0.6 read as rows of white dots.)
+const BEAD_SPOT = 0.1;
 
 /** How much of the surface's bumpiness the sun glints see (1 = all of it). */
 const GLINT_ROUGHNESS = 0.4;
@@ -229,6 +255,12 @@ export interface LiquidLook {
   /** The same on the rounded edges of thin or broken liquid, and how bright the glints there are (1 = as for water). */
   edgeRoughness: number;
   edgeGlint: number;
+  /** Thin liquid on the glass and walls is drawn as separate beads (water), not as a film (honey). */
+  beadsOnGlass: boolean;
+  /** Its surface mirrors the inside of the box (see `interior`), not `sky`. */
+  reflectsBox: boolean;
+  /** 1 to give thin liquid its own look (water: a clear film with a lens edge); 0 to draw it like the rest of the body. */
+  thinLook: number;
 }
 
 export const LIQUID_LOOKS = {
@@ -243,6 +275,9 @@ export const LIQUID_LOOKS = {
     glintRoughness: GLINT_ROUGHNESS,
     edgeRoughness: 1,
     edgeGlint: 1,
+    beadsOnGlass: true,
+    reflectsBox: true,
+    thinLook: 1,
   },
   // Honey lets red through, a little green and no blue: gold where it is thin, deep amber where
   // it is thick. Even a film of it is coloured, a tap leaves hardly a ripple, and what it
@@ -250,10 +285,10 @@ export const LIQUID_LOOKS = {
   honey: {
     absorb: [0.012, 0.07, 0.3],
     body: [0.5, 0.2, 0.01],
-    tintFrom: [0.2, 1.5],
+    tintFrom: [0, 0.4],
     rippleTilt: 0.5,
     // (A pale sky in its surface, and the pale rim water has, made its top a band of froth.)
-    sky: [[0.62, 0.36, 0.1], [0.5, 0.28, 0.06]],
+    sky: [[0.36, 0.19, 0.05], [0.3, 0.15, 0.04]],
     beads: 0,
     // Honey lies far smoother than water, and its particles' bumps, kept as they are for water,
     // read on it as a band of froth along the top. Only real waves and folds bend its surface.
@@ -262,6 +297,11 @@ export const LIQUID_LOOKS = {
     // (On the edges of falling lumps, sharp glints came out as white scratches.)
     edgeRoughness: 0.35,
     edgeGlint: 0.25,
+    beadsOnGlass: false,
+    reflectsBox: false,
+    // (Thin honey is still gold. Given water's clear, colourless thin look, the edges of
+    // sliding honey and the top of it at rest were pale cream flakes and a blotchy crust.)
+    thinLook: 0,
   },
 } satisfies Record<string, LiquidLook>;
 
@@ -275,6 +315,8 @@ export interface WaterSource {
   maxRippleSources: number;
   /** Tells sand from other solid things: 1 where what lies `distance` cells away at `coord` is sand. */
   sandMask?: (coord: N, distance: N) => N;
+  /** How much loose sand is seen at `coord` (see SandRenderer.hazeAt), for cloudy water. */
+  sandHaze?: (coord: N) => N;
   /** How far in front of the sand (cells) something `distance` cells away at `coord` is; large where there is no sand. */
   sandAhead?: (coord: N, distance: N) => N;
 }
@@ -287,6 +329,12 @@ export class WaterRenderer {
   readonly boxMin = uniform(new THREE.Vector3(-1e6, -1e6, -1e6));
   readonly boxMax = uniform(new THREE.Vector3(1e6, 1e6, 1e6));
   readonly sunDirection = uniform(new THREE.Vector3(0.4, 0.8, 0.45).normalize());
+  /**
+   * The colour of the box's walls, which is what the surface mirrors (see reflectsBox). The box
+   * is sealed: above the water there is no sky, only more of the box. A bright sky in the top
+   * of still water, seen from just above it, made a white, streaky band that read as foam.
+   */
+  readonly interior = uniform(new THREE.Color(0.5, 0.5, 0.5));
 
   /** Fine ripples (tap rings) laid over the particle surface. */
   readonly ripples: RippleLayer;
@@ -733,7 +781,7 @@ export class WaterRenderer {
             max(texture(thicknessTexture, coord.add(vec2(0, wide.y))).r, texture(thicknessTexture, coord.sub(vec2(0, wide.y))).r),
           );
           const most = max(max(max(tL, tR), max(max(tU, tD), tC)), further);
-          thin.assign(float(1).sub(smoothstep(THIN_BELOW[0], THIN_BELOW[1], most)));
+          thin.assign(float(1).sub(smoothstep(THIN_BELOW[0], THIN_BELOW[1], most)).mul(look.thinLook));
           // Where thin water ends, and how far inside that line this pixel is, in LENS_REACHes:
           // the amount of water above the least that counts, over how fast it is falling away.
           const downhill = vec2(tL.sub(tR), tD.sub(tU)).mul(0.5);
@@ -794,7 +842,9 @@ export class WaterRenderer {
         const transmittance = exp(vec3(...look.absorb).mul(mix(tinting, min(thickness.mul(SAND_UNDER_WATER_CLEAR), SAND_UNDER_WATER_DEEPEST), overSand)).negate());
         const waterBody = vec3(...look.body);
         // Towards its edge a body of water curves away like a lens and passes less light.
-        const bodyEdge = mix(0.72, 1.0, smoothstep(0.0, 0.85, interior));
+        // (Gently: at 0.72 every hole in the water, round a finger or a carried stone, had a dark
+        // ring, which testers saw as grey halos.)
+        const bodyEdge = mix(0.87, 1.0, smoothstep(0.0, 0.85, interior));
         // The lens edge of thin water is shaded on the side facing away from the light only.
         const onSand = mix(1.0, LENS_OVER_SAND, overSand);
         lensShare.mulAssign(onSand);
@@ -804,12 +854,23 @@ export class WaterRenderer {
         const rim = bead.mul(mix(BEAD_SHADE, BEAD_LIT, facesLight)).mul(onSand);
         const lens = vec3(mix(bodyEdge, 1.0, thin)).mul(mix(1.0, float(WET_WALL).mul(float(1).sub(rim)), thin.mul(THIN_ON ? 1 : 0)));
         fresnel.mulAssign(mix(1.0, onSand, thin.mul(float(1).sub(awayFromRim))));
-        const refracted = behind.mul(transmittance).mul(lens).add(waterBody.mul(float(1).sub(transmittance.g)));
+        const refracted = behind.mul(transmittance).mul(lens).add(waterBody.mul(float(1).sub(transmittance.g))).toVar();
+        // Cloudy water. Sand stirred up into water clouds it: the fine part of it hangs there as
+        // a haze, not only as separate grains. Testers saw water stay perfectly clear right next
+        // to moving sand. Where a thin scatter of sand is seen in the water (not a solid bed,
+        // which is drawn as sand), the water takes on a sandy haze.
+        if (this.source.sandHaze) {
+          const haze = this.source.sandHaze(coord);
+          const cloudy = smoothstep(MURK_FROM[0], MURK_FROM[1], haze).mul(float(1).sub(smoothstep(MURK_UNTIL[0], MURK_UNTIL[1], haze))).mul(float(1).sub(overSand));
+          refracted.assign(mix(refracted, vec3(...MURK_COLOUR), cloudy.mul(MURK_MOST)));
+        }
 
         // Reflection of a simple sky that stays level with the real world.
         const reflected = reflect(view.negate(), normal).toVar();
         const height = dot(reflected, this.up);
-        const sky = mix(vec3(...look.sky[0]), vec3(...look.sky[1]), smoothstep(0.0, 1.0, height));
+        const sky = look.reflectsBox
+          ? mix(vec3(this.interior).mul(INTERIOR_MIRRORED[0]), vec3(this.interior).mul(INTERIOR_MIRRORED[1]), smoothstep(0.0, 1.0, height))
+          : mix(vec3(...look.sky[0]), vec3(...look.sky[1]), smoothstep(0.0, 1.0, height));
         const environment = mix(vec3(0.10, 0.12, 0.14), sky, smoothstep(-0.25, 0.1, height));
         // The sun: a small, very bright core with a soft glow around it, so highlights have a
         // bright centre that falls off rather than a flat white patch with a hard rim.
@@ -823,7 +884,55 @@ export class WaterRenderer {
           .add(pow(towardsSun, LENS_GLINT[0]).mul(LENS_GLINT[1] * look.edgeGlint).mul(lensShare))
           .add(bead.mul(smoothstep(0.2, 0.9, dot(edgeOut, light))).mul(onSand).mul(BEAD_BRIGHT));
 
-        const water = mix(refracted, environment, fresnel).add(glint);
+        const water = mix(refracted, environment, fresnel).add(glint).toVar();
+
+        // Thin water on the glass and walls: beads, not a film. Water left behind as a slosh
+        // drains away is a sparse layer of particles; drawn as a film it was a grey, smoky veil
+        // with dark outlines (four rounds of shading it differently all failed). On real glass
+        // that water stands in separate drops. So where water is thin, a fixed pattern of beads
+        // is shown, more and larger the more water there is, each a small lens: the wall seen
+        // through it flipped, a dark rim on the side away from the light, a bright spot on the
+        // side towards it.
+        if (THIN_ON && look.beadsOnGlass) {
+          If(thin.greaterThan(0.01), () => {
+            const p = coord.mul(vec2(this.aspect, 1)).mul(BEADS_DOWN).toVar();
+            // (Only the four pattern cells whose middles are nearest can reach this pixel: a bead
+            // sits within 0.3 of its cell's middle and is at most 0.36 across. Nine cells, the
+            // usual search, cost a frame a millisecond and a half while a slosh left the glass wet.)
+            const cell = floor(p.sub(0.5)).toVar();
+            const nearest = float(9).toVar();
+            const local = vec2(0).toVar();
+            const plenty = smoothstep(BEADS_FROM[0], BEADS_FROM[1], here).toConst('plenty');
+            for (let i = 0; i <= 1; i++) {
+              for (let j = 0; j <= 1; j++) {
+                const c = cell.add(vec2(i, j));
+                const h1 = fract(sin(dot(c, vec2(127.1, 311.7))).mul(43758.5453));
+                const h2 = fract(sin(dot(c, vec2(269.5, 183.3))).mul(43758.5453));
+                const h3 = fract(sin(dot(c, vec2(419.2, 371.9))).mul(43758.5453));
+                const centre = c.add(vec2(h1, h2).mul(0.6).add(0.2));
+                // (Fewer and smaller beads where there is little water.)
+                const there = select(h3.lessThan(mix(BEAD_SHARE[0], BEAD_SHARE[1], plenty)), 1.0, 0.0);
+                const radius = mix(BEAD_SIZE[0], BEAD_SIZE[1], fract(h3.mul(7.31))).mul(mix(0.6, 1.0, plenty)).mul(there).add(0.0001);
+                const offset = p.sub(centre);
+                const scaled = length(offset).div(radius);
+                If(scaled.lessThan(nearest), () => {
+                  nearest.assign(scaled);
+                  local.assign(offset.div(radius));
+                });
+              }
+            }
+            const inBead = float(1).sub(smoothstep(0.8, 1.0, nearest)).toConst('inBead');
+            // (On screen y runs downwards; the light's direction is given with y up.)
+            const at = vec2(local.x, local.y.negate());
+            const away = smoothstep(-0.2, 0.7, dot(at, light).negate());
+            const edge = smoothstep(0.45, 1.0, nearest);
+            const through = texture(sceneTexture, coord.sub(local.mul(BEAD_LENS).div(vec2(this.aspect, 1)))).rgb;
+            const spot = smoothstep(0.7, 0.95, float(1).sub(length(at.sub(light.mul(0.42)))));
+            const beadColour = through.mul(mix(1.0, BEAD_RIM_DARK, edge.mul(away))).add(spot.mul(BEAD_SPOT));
+            const wetWall = texture(sceneTexture, coord).rgb.mul(WET_WALL);
+            water.assign(mix(water, mix(wetWall, beadColour, inBead), thin));
+          });
+        }
         // Soft outline: fade between dry and wet across the edge instead of a hard step.
         const outline = THIN_ON ? smoothstep(OUTLINE[0], OUTLINE[1], coverage) : smoothstep(0.44, 0.58, coverage);
         // (Thin water lying on sand is not drawn, nor the edge of any water on sand. Drawn, they

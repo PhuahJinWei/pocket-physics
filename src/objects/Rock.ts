@@ -23,9 +23,15 @@ import type { BodyShape } from '../sim/RigidBodies';
 type N = any;
 const {
   Fn, uniform, float, vec3, positionLocal, positionView, normalView,
-  abs, clamp, cross, dFdx, dFdy, dot, mix, normalize, sign, sin, smoothstep,
+  abs, clamp, cross, dFdx, dFdy, dot, max, mix, normalize, pow, reflect, sign, sin, smoothstep,
   mx_noise_float, mx_fractal_noise_float, mx_worley_noise_float,
 } = TSL as N;
+
+/** A wet stone's sheen (see emissiveNode): where the broad light over the box is (view space), how tight and bright its reflection, and how bright the rim. */
+const SHEEN_LIGHT = vec3(-0.25, 0.8, 0.55).normalize();
+const SHEEN_TIGHT = 18;
+const SHEEN_BRIGHT = 0.32;
+const SHEEN_RIM = 0.12;
 
 /** Physics points per grid cell. Matches the water's resting density, as for the figures. */
 const POINTS_PER_CELL = 1.5;
@@ -104,7 +110,11 @@ export function makeRock(seed: number, size: number, form: RockForm, stone: Rock
   half.multiplyScalar(size);
   // Broad lumps (as a share of the radius), and for a broken stone a few flat faces where it
   // split: each a direction and how far out the cut is, as a share of the stone's reach there.
-  const lumps = form === 'broken' ? 0.09 : form === 'flat' ? 0.05 : 0.07;
+  // (Pebbles were 0.07, with no finer bumps and the same at both ends: testers saw smooth,
+  // perfect ellipses, "a speckled egg or golf ball".)
+  const lumps = form === 'broken' ? 0.11 : form === 'flat' ? 0.08 : 0.13;
+  // One end fuller than the other, as worn stones are: along the long side, either way.
+  const lopsided = (next() * 2 - 1) * (form === 'flat' ? 0.06 : 0.1);
   const cuts = form === 'broken'
     ? Array.from({ length: 4 + Math.floor(next() * 3) }, () => {
       const normal = new THREE.Vector3(next() * 2 - 1, next() * 2 - 1, next() * 2 - 1).normalize();
@@ -113,7 +123,10 @@ export function makeRock(seed: number, size: number, form: RockForm, stone: Rock
     })
     : [];
   /** How far out the (uncut) surface is in direction `u` of the squashed ball, as a multiple of it. */
-  const swell = (u: THREE.Vector3): number => 1 + noise.fractal(u.x * 1.3, u.y * 1.3, u.z * 1.3) * lumps;
+  const swell = (u: THREE.Vector3): number => 1
+    + noise.fractal(u.x * 1.3, u.y * 1.3, u.z * 1.3) * lumps
+    + noise.fractal(u.x * 3.1 + 7, u.y * 3.1 + 7, u.z * 3.1 + 7) * lumps * 0.35
+    + u.x * lopsided;
 
   // The surface: a ball made smooth (one point per corner, so the shading is not faceted),
   // pushed out to the stone's shape, and cut flat where it split.
@@ -140,7 +153,7 @@ export function makeRock(seed: number, size: number, form: RockForm, stone: Rock
   const spacing = Math.cbrt(1 / POINTS_PER_CELL);
   const inside: number[] = [];
   const direction = new THREE.Vector3();
-  const reach = Math.ceil((size * (1 + lumps * 2)) / spacing);
+  const reach = Math.ceil((size * (1 + lumps * 3 + Math.abs(lopsided))) / spacing);
   for (let x = -reach; x <= reach; x++) {
     for (let y = -reach; y <= reach; y++) {
       for (let z = -reach; z <= reach; z++) {
@@ -171,7 +184,9 @@ export function makeRock(seed: number, size: number, form: RockForm, stone: Rock
   // ---- what it looks like ---------------------------------------------------------------
 
   const wetness = uniform(0);
-  const material = stoneMaterial(look, wetness, next() * 100);
+  /** How much of it is under water now (the sheen shows only out of it). */
+  const submerged = uniform(0);
+  const material = stoneMaterial(look, wetness, submerged, next() * 100);
   const object = new THREE.Mesh(geometry, material);
 
   let wet = 0;
@@ -184,6 +199,7 @@ export function makeRock(seed: number, size: number, form: RockForm, stone: Rock
         ? wet + (1 - wet) * (1 - Math.exp(-WET_RATE * seconds))
         : Math.max(0, wet - seconds / DRY_SECONDS);
       wetness.value = wet;
+      submerged.value = THREE.MathUtils.clamp(inWater, 0, 1);
     },
     dry() {
       wet = 0;
@@ -199,7 +215,7 @@ export function makeRock(seed: number, size: number, form: RockForm, stone: Rock
  * The stone's surface. Every stone's material is the same shader with different numbers in it,
  * so all of them together cost one shader to build.
  */
-function stoneMaterial(look: StoneLook, wetness: N, offset: number): THREE.MeshStandardNodeMaterial {
+function stoneMaterial(look: StoneLook, wetness: N, submerged: N, offset: number): THREE.MeshStandardNodeMaterial {
   const colour = (rgb: [number, number, number]): N => uniform(new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2], THREE.SRGBColorSpace));
   const base = colour(look.base);
   const dark = colour(look.dark);
@@ -255,6 +271,22 @@ function stoneMaterial(look: StoneLook, wetness: N, offset: number): THREE.MeshS
     // (A little rougher in the pits, a little smoother on the paler grains.)
     const own = clamp(roughness.add(pit.mul(0.15)).add(fine.mul(0.06)), 0.05, 1);
     return mix(own, 0.14, wetHere);
+  })();
+
+  // A wet stone's sheen. Glossy alone is not enough: the box is lit by one sun direction, which
+  // a smooth surface shows as a single small point, easily missed, and testers saw wet stones
+  // lifted out of the water as dry. Real wet stone mirrors the broad light over it, as a soft
+  // bright patch, and the room around it along its rim. Only where the stone is wet.
+  material.emissiveNode = Fn(() => {
+    const dry = mx_noise_float(p.mul(0.7)).mul(0.5).add(0.5);
+    const wetHere = smoothstep(dry.mul(0.75), dry.mul(0.75).add(0.25), wetness);
+    const toEye = normalize(positionView.negate());
+    const mirrored = reflect(toEye.negate(), normalView);
+    const overhead = pow(max(dot(mirrored, SHEEN_LIGHT), 0), SHEEN_TIGHT).mul(SHEEN_BRIGHT);
+    const rim = pow(float(1).sub(max(dot(normalView, toEye), 0)), 4).mul(SHEEN_RIM);
+    // (Only out of the water. Under it there is no film of water on air to shine, and with the
+    // sheen there stones looked pale and glassy, "like gems".)
+    return vec3(overhead.add(rim)).mul(wetHere).mul(float(1).sub(smoothstep(0.2, 0.6, submerged)));
   })();
 
   // Fine relief: the grain and the pits tilt the surface a little. (Worked out from how the

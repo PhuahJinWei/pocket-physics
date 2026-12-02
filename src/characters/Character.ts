@@ -56,7 +56,9 @@ const RENAME: Record<string, string> = {
 /** How many physics points per grid cell fill a body. Matches the water's resting density. */
 const POINTS_PER_CELL = 1.5;
 /** Overall weight compared with water. Lower rides higher. */
-const DENSITY = 0.35;
+// (0.35 when water was squashed to three times its density at rest; with water at its true
+// density that sank the figure four fifths under.)
+const DENSITY = 0.2;
 /** How much heavier the back is than the front, so characters settle floating face up. */
 const BACK_HEAVY = 0.85;
 /** Ink outline thickness, in model units (the models are about 0.8 wide). */

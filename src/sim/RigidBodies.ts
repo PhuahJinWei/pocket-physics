@@ -69,6 +69,11 @@ interface BodyState extends Body {
   restPosition: THREE.Vector3;
   restQuaternion: THREE.Quaternion;
   restDown: THREE.Vector3;
+  /** Its motion averaged over the last moments (see CALM_SECONDS), which the rest rule goes by. */
+  meanVelocity: THREE.Vector3;
+  meanSpin: THREE.Vector3;
+  /** Seconds since it last came into sand (0 while out of it): see IMPACT_SECONDS. */
+  sandFor: number;
   /** True if a finger touched it this frame. */
   touched: boolean;
   /** True while a finger has hold of it (see hold). */
@@ -93,9 +98,11 @@ const SAND_FRICTION = 0.6;
  */
 const FLOATING_SHARE = 0.4;
 /** How quickly water slows a fully submerged body's drift and spin (per second). */
-const WATER_DRAG = 2.2;
+// (2.2 let a figure rising from the bottom of an upturned box leap twenty cells out of the water.)
+const WATER_DRAG = 6;
 /** The same for a thick liquid (honey): a body barely coasts in it, and sinks or rises slowly. */
-const THICK_DRAG = 14;
+// (14 let a figure fall clean out of a box of honey within a second of turning it over.)
+const THICK_DRAG = 40;
 const WATER_SPIN_DRAG = 4;
 /**
  * How quickly sand slows a body lying in it (per second, for a body wholly buried; in
@@ -120,6 +127,15 @@ const REST_SPEED = 1.2;
 const REST_SPIN = 0.5;
 const REST_AFTER = 0.5;
 const WAKE_SPEED = 1.5;
+/** Downward speed (cells per second) up to which sinking is held back by the ground and sand drags (see touch). */
+const SINK_RESISTED = 12;
+/** For this long after a body comes into sand, its fall is stopped hard (per second, times the share of it in sand). */
+const IMPACT_SECONDS = 0.4;
+const IMPACT_DRAG = 90;
+/** A body falling faster than this (cells per second) is never put to rest. */
+const REST_FALL = 6;
+/** Over how long (seconds) the rest rule averages a body's motion. */
+const CALM_SECONDS = 0.4;
 const WAKE_SPIN = 0.8;
 const WAKE_TURN = 4;
 /**
@@ -262,6 +278,9 @@ export class RigidBodies {
         restPosition: new THREE.Vector3(),
         restQuaternion: new THREE.Quaternion(),
         restDown: new THREE.Vector3(),
+        meanVelocity: new THREE.Vector3(),
+        meanSpin: new THREE.Vector3(),
+        sandFor: 0,
         touched: false,
         held: false,
         inWater: 0,
@@ -531,6 +550,7 @@ export class RigidBodies {
       }
     }
     state.inSand = buried / count;
+    state.sandFor = state.inSand > 0.05 ? state.sandFor + seconds : 0;
 
     // Water: slows drifting and spinning, and carries some or all of the weight.
     const submerged = wet / count;
@@ -547,6 +567,20 @@ export class RigidBodies {
     state.afloat = grounded <= 0.5;
     state.sinceContact = found > 0 ? 0 : state.sinceContact + seconds;
     const onGround = !state.afloat && state.sinceContact < CONTACT_LINGERS;
+    // Both drags below slow the body towards standing still, not towards the sand around it,
+    // which falls too when the box is turned over: a buried figure or stone was held back and
+    // hung in mid-air with a hole under it while the sand fell away. So whatever part of its
+    // motion goes with gravity beyond a slow sinking speed is left alone. (Below it the drags
+    // act, so a figure or a stone does not sink into a resting bed of sand like quicksand,
+    // which it did with all its downward motion left alone; they also act sideways and up.)
+    const falling = Math.max(0, state.velocity.dot(down) - SINK_RESISTED);
+    state.velocity.addScaledVector(down, -falling);
+    // ...except just after it lands in sand. A stone thrown or dropped onto a bed of dry sand
+    // kept its fall and went straight under within a quarter of a second, as if into water.
+    // Real sand stops it within about its own size. (One already buried, falling with the
+    // sand as the box turns over, has been in sand longer than this.)
+    const impact = state.sandFor > 0 && state.sandFor < IMPACT_SECONDS ? state.inSand : 0;
+    const keptFall = falling * Math.exp(-IMPACT_DRAG * impact * seconds);
     if (onGround) {
       const settle = Math.exp(-GROUND_DRAG * grounded * seconds);
       state.velocity.multiplyScalar(settle);
@@ -555,6 +589,7 @@ export class RigidBodies {
     // Sand: shoving through it takes effort, the more of the body is in it.
     state.velocity.multiplyScalar(Math.exp(-SAND_DRAG * state.inSand * seconds));
     state.angularVelocity.multiplyScalar(Math.exp(-SAND_SPIN_DRAG * state.inSand * seconds));
+    state.velocity.addScaledVector(down, keptFall);
 
     // Afloat: turn the face (the body's own +z) towards the glass (the box's +z).
     if (state.turnsToFace && submerged > 0.15) {
@@ -704,12 +739,19 @@ export class RigidBodies {
     }
     const pull = gravity.length();
     const down = this.down.copy(gravity).divideScalar(Math.max(pull, 1e-6));
+    // The motion the rule goes by is averaged over a moment. The motion read back each frame
+    // is noisy: a stone lying still on the bottom under water read as moving at 1 to 7 cells a
+    // second and turning, in every direction by turns, and never came to rest. Averaged, that
+    // noise cancels out; real rolling or sliding does not.
+    const blend = 1 - Math.exp(-seconds / CALM_SECONDS);
+    state.meanVelocity.lerp(state.velocity, blend);
+    state.meanSpin.lerp(state.angularVelocity, blend);
     // Speed across the ground only. On a hard floor the solver hands back, every frame, the
     // fall that the floor is about to stop (a few cells per second straight down), and that
     // is not the body moving.
-    const falling = Math.max(0, state.velocity.dot(down));
-    const speed = this.dv.copy(state.velocity).addScaledVector(down, -falling).length();
-    const turning = state.angularVelocity.length();
+    const falling = Math.max(0, state.meanVelocity.dot(down));
+    const speed = this.dv.copy(state.meanVelocity).addScaledVector(down, -falling).length();
+    const turning = state.meanSpin.length();
 
     if (state.atRest) {
       // (It went to rest touching something. If it no longer is, what it rested on has gone.)
@@ -729,7 +771,11 @@ export class RigidBodies {
     }
 
     const still = !state.afloat && state.sinceContact < CONTACT_LINGERS && !state.touched && pull >= 1
-      && speed < REST_SPEED && turning < REST_SPIN;
+      && speed < REST_SPEED && turning < REST_SPIN
+      // (The fall a floor hands back is a few cells a second. Faster, it is really falling: a
+      // stone buried in sand that fell away when the box was turned over counted as touching,
+      // its sideways speed was nothing, and it was put to rest in mid-air.)
+      && falling < REST_FALL;
     state.stillFor = still ? state.stillFor + seconds : 0;
     // (Only on a frame when it is actually touching: held in that pose, it then stays touching.)
     if (state.stillFor >= REST_AFTER && state.sinceContact === 0) {

@@ -24,6 +24,11 @@ import { makeRock, type RockForm, type RockStone } from './objects/Rock';
  * (The single-purpose switches, `?thin=0`, `?water=0` and the rest, work in either mode.)
  */
 const DEV_MODE = new URLSearchParams(location.search).get('dev') === '1';
+/**
+ * `?test=1`: the `__tank` handle alone, with the visitor's look and no readout and no hint
+ * messages, for testers who must not be told what is in the tank.
+ */
+const TEST_HANDLE = new URLSearchParams(location.search).get('test') === '1';
 /** The walls' finish for visitors (a name from WALL_LOOKS); dev mode uses white. `?wall=` overrides both. */
 const WALL_LOOK = 'teal';
 const LITE_KEY = 'pocket-tank-lite';
@@ -71,21 +76,16 @@ const SCENES = {
 /**
  * How honey moves, as settings of the solver's liquid (see FluidSolver.drag and cohesion). It
  * creeps where water runs, holds together in one mass, and is still moved at speeds far below
- * those at which water is left to lie.
+ * those at which water is left to lie. (Not moved below 0.15 cells a second, an arch of honey
+ * sagging more slowly than that under its drag froze in place for over a minute.)
  */
-const HONEY = { viscosity: 2, drag: 14, shearDrag: 26, cohesion: 60, sleepSpeed: 0.15, wakeSpeed: 0.5 };
+const HONEY = { viscosity: 2, drag: 14, shearDrag: 16, cohesion: 25, sleepSpeed: 0.02, wakeSpeed: 0.06, stiffness: 500, adhesion: 30 };
 type SceneId = keyof typeof SCENES;
 const SCENE_IDS = Object.keys(SCENES) as SceneId[];
 /** Where the scene picked in this tab is kept (like THINGS_KEY). */
 const SCENE_KEY = 'pocket-tank-scene';
 const SCENE = pickScene();
 const GRAVITY_CELLS = 220; // strength of 1 g, in cells per second squared
-/**
- * How much faster than real time the box runs. Its gravity is far weaker than real gravity for
- * a box this small (the solver cannot follow anything faster per step), so at true speed things
- * fall as if the box were a metre tall. Running its clock fast is the same as stronger gravity,
- * and costs that many more steps per frame. `?speed=1` gives true time.
- */
 /** How fast (per second) finger marks in sand fade once pressed sand has let go. */
 const DENT_FADE = 3;
 /**
@@ -104,10 +104,24 @@ const START_SETTLE = 5;
 const THINGS_DROP_AT = 2.5;
 /** Test hook: scales the frame clock (0 freezes the box so a moment can be looked at). */
 const devClock = { speed: 1 };
+/**
+ * How much faster than real time the box runs. Its gravity is far weaker than real gravity for
+ * a box this small (the solver cannot follow anything faster per step), so at true speed things
+ * fall as if the box were a metre tall: every blind tester called it slow motion, and in a blind
+ * side-by-side twice true time won over 1.5 and 1 (falls of about half a second across the box,
+ * still slower than a real one). Running its clock fast is the same as stronger gravity, and
+ * costs that many more simulation steps per frame (at twice: about three tenths more per frame
+ * on the phone shape, since drawing costs more than simulating). Honey keeps true time: it is
+ * slow by nature, and faster it closes a finger's trail too soon. `?speed=` sets it (1 gives
+ * true time).
+ */
+const SCENE_SPEED: Record<SceneId, number> = { mixed: 2, sand: 2, water: 2, honey: 1 };
 const fixedSpeed = Number(new URLSearchParams(location.search).get('speed')) || 0;
-const TIME_SCALE = fixedSpeed ? Math.min(3, Math.max(0.5, fixedSpeed)) : 1;
-/** What the clock drops to on a device that cannot keep up at full speed (see "keeping up"). */
-const SLOWER_TIME_SCALE = 1;
+const TIME_SCALE = fixedSpeed ? Math.min(3, Math.max(0.5, fixedSpeed)) : SCENE_SPEED[SCENE];
+/** How much the clock slows, each time, on a device that cannot keep up (see "keeping up"); never below true time. */
+const SLOWER_BY = 0.5;
+/** Roughly how much brighter the lights make a wall than its tile colour (see WaterRenderer.interior). */
+const WALL_LIT = 3.5;
 const CAMERA_FOV = 28; // degrees; smaller = flatter, larger = deeper-looking box
 /**
  * Every character there can be in the tank, with its name on the controls. Chiikawa is in at
@@ -293,6 +307,12 @@ async function boot(): Promise<void> {
     solver.drag.value = HONEY.drag;
     solver.shearDrag.value = HONEY.shearDrag;
     solver.cohesion.value = HONEY.cohesion;
+    solver.adhesion.value = HONEY.adhesion;
+    // (Softer than water and sand. Honey moves too slowly to show it squashing, and at their
+    // stiffness, gaps it trapped as it poured stayed open as a spongy swelling for twenty
+    // seconds, and a pour broke into an even curtain of bead columns. A stronger pull at the
+    // surface, 60, made the beads too.)
+    solver.stiffness.value = HONEY.stiffness;
     solver.sleepSpeed.value = HONEY.sleepSpeed;
     solver.wakeSpeed.value = HONEY.wakeSpeed;
     solver.sprays.value = 0;
@@ -310,6 +330,7 @@ async function boot(): Promise<void> {
     maxRippleSources: MAX_FINGERS,
     sandMask: sand ? (coord, distance) => sand.maskAt(coord, distance) : undefined,
     sandAhead: sand ? (coord, distance) => sand.aheadAt(coord, distance) : undefined,
+    sandHaze: sand ? (coord) => sand.hazeAt(coord) : undefined,
   });
   scene.add(water.spray);
   water.boxMin.value.set(WALL, WALL, WALL);
@@ -325,6 +346,9 @@ async function boot(): Promise<void> {
   // viewer (the glass) is see-through.
   const wallUp = uniform(new THREE.Vector3(0, 1, 0));
   const wallLook = WALL_LOOKS[query.get('wall') ?? ''] ?? WALL_LOOKS[DEV_MODE ? 'white' : WALL_LOOK];
+  // What the water's surface mirrors: the walls, as lit. (The lights below make a wall about
+  // this many times brighter than its tile colour.)
+  water.interior.value.setRGB(...wallLook.tile).multiplyScalar(WALL_LIT);
   // (The page behind the canvas takes the same colour, so loading and resizing do not flash.)
   document.body.style.background = wallLook.page;
   const casters = things.map((thing) => ({
@@ -523,7 +547,7 @@ async function boot(): Promise<void> {
   // Development only: lets the browser console inspect the running simulation, and `magnify`
   // shows part of the picture enlarged pixel for pixel, for checking fine detail.
   let drawLens: (() => void) | null = null;
-  if (import.meta.env.DEV || DEV_MODE) {
+  if (import.meta.env.DEV || DEV_MODE || TEST_HANDLE) {
     const lens = document.createElement('canvas');
     lens.style.cssText = 'position:fixed;left:0;top:0;z-index:10;image-rendering:pixelated;display:none';
     document.body.appendChild(lens);
@@ -554,9 +578,10 @@ async function boot(): Promise<void> {
   // ---- keeping up --------------------------------------------------------------------------
   // Phones differ enormously in speed and this cannot be tried on all of them, so the page
   // watches its own frame rate. If it falls behind it draws at a lower sharpness (the cheapest
-  // thing to give up, and the least visible on a small screen), then runs the box's clock a
-  // little less fast (a sixth fewer steps per frame), then lowers sharpness further; if it is
-  // still behind at the lowest, it restarts once with a lighter simulation. It never steps
+  // thing to give up, and the least visible on a small screen), then runs the box's clock less
+  // fast (a step at a time down to true time, each a quarter or a third fewer simulation steps
+  // per frame), then lowers sharpness further; if it is still behind at the lowest, it
+  // restarts once with a lighter simulation. It never steps
   // back up, so it cannot flicker between settings.
   let watched = 0;
   let watchedSeconds = 0;
@@ -583,8 +608,8 @@ async function boot(): Promise<void> {
     slowSpells = 0;
 
     const next = SHARPNESS.find((step) => step < sharpness - 0.01);
-    if (!fixedSpeed && timeScale > SLOWER_TIME_SCALE && sharpness <= SHARPNESS[1] + 0.01) {
-      timeScale = SLOWER_TIME_SCALE;
+    if (!fixedSpeed && timeScale > 1 && sharpness <= SHARPNESS[1] + 0.01) {
+      timeScale = Math.max(1, timeScale - SLOWER_BY);
       fingers.timeScale = timeScale;
       hud.set('quality', `sharpness ${sharpness}, speed ${timeScale} (was ${fps.toFixed(0)} fps)`);
       settleFrames = 90;
@@ -646,7 +671,7 @@ async function boot(): Promise<void> {
       screens.hideLoading();
       reveal();
       controls.show();
-      if (asksForSensors && !sensorsAsked) screens.toast(`Tap the screen to let the ${particleCount === 0 && sandCount > 0 ? 'sand' : liquid} follow your phone.`, 0);
+      if (asksForSensors && !sensorsAsked && !TEST_HANDLE) screens.toast(`Tap the screen to let the ${particleCount === 0 && sandCount > 0 ? 'sand' : liquid} follow your phone.`, 0);
     }
 
     tilt.frameTurn = frameTurn;
@@ -691,7 +716,9 @@ async function boot(): Promise<void> {
       sand.fall.value.set(tilt.gravity.x, -tilt.gravity.y);
       sand.prepare(renderer, camera, presses, 1 - Math.exp(-dt * DENT_FADE * (1 - solver.dentHold)), dt);
     }
-    if (showBalls) {
+    // (With no liquid in the tank there is nothing for the liquid's passes to draw: about 4 ms
+    // of a phone-shaped frame went on them in a tank of sand alone.)
+    if (showBalls || particleCount === 0) {
       renderer.render(scene, camera);
     } else {
       // Keep the reflected sky level with the real world, and the sun a fixed way off overhead.

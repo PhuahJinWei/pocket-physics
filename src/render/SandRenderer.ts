@@ -53,6 +53,8 @@ const BLOB_RADIUS = 1.6;
 const FLYING_SPEED = [20, 50];
 /** How much less sand in flight counts towards "how much sand is here". */
 const FLYING_THIN = 0.45;
+/** How much less sand suspended in water counts in the "amount" buffer (see the solver's `loose`). */
+const SUSPENDED_THIN = 0.7;
 const BLOB_FALLOFF = 3.2;
 /**
  * How the amount of sand turns into how many grains are drawn: none below the first value,
@@ -71,6 +73,8 @@ const RELIEF_RADII = [1.5, 4.2];
 const RELIEF_DEPTH = 2.2;
 /** How much a full hollow is darkened, and how much a full rise is lightened. */
 const HOLLOW_SHADE = 0.32;
+/** The biggest step in distance (cells) between neighbouring points that still counts as relief (see buildExtras). */
+const RELIEF_STEP_MOST = 3;
 /** `?dents=0` turns the sharp dent layer off, to compare. */
 const DENTS_ON = new URLSearchParams(location.search).get('dents') !== '0';
 /** How steep the walls of a dent are lit as (per dent-map pixel of slope). */
@@ -178,6 +182,7 @@ export class SandRenderer {
     const vShade: N = varying(fract(sin(float(instanceIndex).mul(12.9898)).mul(43758.5453)));
     const vWet: N = varying(particle.get('wet'));
     const vFlying: N = varying(smoothstep(FLYING_SPEED[0], FLYING_SPEED[1], length(particle.get('velocity'))));
+    const vLoose: N = varying(particle.get('loose'));
 
     const geometry = new THREE.PlaneGeometry(2, 2);
     /** A camera-facing square of the given radius around each particle. */
@@ -213,7 +218,9 @@ export class SandRenderer {
       // (the sparse rule below) instead of sailing through the air as one smooth slab.
       // (Green: how much of it is in flight, for the drawing to tell a shower from a surface.)
       const blob = exp(r2.mul(-BLOB_FALLOFF));
-      return vec4(blob.mul(float(1).sub(vFlying.mul(FLYING_THIN))), blob.mul(vFlying), 0, 1);
+      // (Blue: how much of it is suspended in water. Such sand counts for less too, so it is
+      // drawn as a scatter of grains, and the water takes it up as a haze: see hazeAt.)
+      return vec4(blob.mul(float(1).sub(vFlying.mul(FLYING_THIN))).mul(float(1).sub(vLoose.mul(SUSPENDED_THIN))), blob.mul(vFlying), blob.mul(vLoose), 1);
     })();
     amountMaterial.blending = THREE.AdditiveBlending;
     amountMaterial.transparent = true;
@@ -269,6 +276,18 @@ export class SandRenderer {
     const surface: N = texture(this.surfaceTarget.texture, coord);
     const sandDistance: N = surface.b.div(max(surface.a, 0.0001)).sub(1).add(this.glassDistance);
     return (TSL as N).select(surface.a.greaterThan(0.8), sandDistance.sub(distance), 1000.0);
+  }
+
+  /**
+   * Shader expression: how much loose sand is seen at `coord`: the soft sum of every grain
+   * along the line of sight, from the "amount" buffer (the moving part counts in full). For the
+   * water, which goes cloudy where sand is stirred up in it.
+   */
+  hazeAt(coord: N): N {
+    const amounts: N = texture(this.amountTarget.texture, coord);
+    // (Only sand in flight or suspended: counting all of it, the edge of a resting bed had a
+    // grey-white halo.)
+    return amounts.g.add(amounts.b);
   }
 
   maskAt(coord: N, distance: N): N {
@@ -392,9 +411,12 @@ export class SandRenderer {
             const offset = this.texel.mul(this.texelsPerCell).mul(vec2(Math.cos(angle) * radius, Math.sin(angle) * radius));
             const a = texture(smoothed, coord.add(offset)).r.toVar();
             const b = texture(smoothed, coord.sub(offset)).r.toVar();
-            // Where there is no sand on one side, that side says nothing either way.
-            const nearA = select(a.greaterThan(0), a, here);
-            const nearB = select(b.greaterThan(0), b, here);
+            // Where there is no sand on one side, that side says nothing either way. Nor does a
+            // sudden jump in distance: that is not a dent but sand seen far behind something (a
+            // stone or a figure against the glass), and counted as a hollow it put dark smudges
+            // round buried things.
+            const nearA = select(a.greaterThan(0).and(abs(a.sub(here)).lessThan(RELIEF_STEP_MOST)), a, here);
+            const nearB = select(b.greaterThan(0).and(abs(b.sub(here)).lessThan(RELIEF_STEP_MOST)), b, here);
             relief.addAssign(here.mul(2).sub(nearA).sub(nearB));
           }
         }
@@ -498,7 +520,9 @@ export class SandRenderer {
       const dry = mix(withDark, vec3(0.95, 0.90, 0.78), grainB.lessThan(0.03).select(0.7, 0.0));
 
       // Wet sand is much darker and browner: the one thing that tells it from dry at a glance.
-      const colour = mix(dry, dry.mul(vec3(0.38, 0.34, 0.27)), smoothstep(0.1, 0.9, wet));
+      // (Deeper than it was, 0.38 0.34 0.27: testers took sand under water, and sand just out of it,
+      // for dry.)
+      const colour = mix(dry, dry.mul(vec3(0.31, 0.27, 0.19)), smoothstep(0.1, 0.9, wet));
       // Faint patches of lighter and darker sand, carried along by the particles.
       const mottle = shade.mul(0.22).add(0.89);
 

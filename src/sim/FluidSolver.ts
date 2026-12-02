@@ -120,10 +120,19 @@ const SAND_AWASH = [0.5, 0.75];
 /** A water particle with less water than this around it (share of resting density) is a loose drop, never put to sleep. */
 const DROP_BELOW = [0.25, 0.6];
 /** Water thinner than this (share of resting density) and faster than SPRAY_SPEED (cells per second) is spray. */
-const SPRAY_BELOW = [0.3, 0.55];
+// ([0.3, 0.55] took a whole body of water falling in an upturned box, a little thinned out by
+// the fall, for spray: it came down as rain.)
+const SPRAY_BELOW = [0.15, 0.32];
 const SPRAY_SPEED = [15, 40];
+/** A lone drop counts as flying (and is drawn as spray) once it moves this fast, in cells per second. */
+const DROP_MOVING = [2, 6];
 /** Sand is pulled down harder than water, so it sinks through it and water rests on top. */
 const SAND_GRAVITY_SCALE = 1.8;
+/** The fastest sand suspended in water sinks (cells per second, besides the slip), and how quickly (per second) faster sinking is brought back to it. */
+// (6 left sand stirred up through the water for seconds after a flip or a shake, the bed swollen
+// to twice its height and the water hidden in it.)
+const SAND_SINKS_AT_MOST = 14;
+const SAND_SINK_GRIP = 30;
 /** Share of the pressed-sand hold that dry sand has (damp sand has all of it). */
 const DRY_HOLD = 0.15;
 /** Sand faster than this (cells per second) is in flight: not at all below the first, fully from the second. */
@@ -152,6 +161,8 @@ const SAND_STIRRED_SECONDS = 18;
 const SAND_PRESENT = [0.3, 0.6];
 /** ...and this much of what lies underneath it must be sand rather than water, to count as resting on sand. */
 const SAND_RESTING = [0.5, 0.75];
+/** The most by which a particle stops short of a wall, in cells (each has its own share of it: see g2p). */
+const WALL_STAND_OFF = 0.3;
 /** Water counts as trapped under sand when the sand over it is this dense (as a share of resting density). */
 const WATER_TRAPPED = [1.0, 1.67];
 /** Water counts as inside sand (and is not drawn as water) when the sand around it is this dense. */
@@ -166,12 +177,29 @@ const SAND_DRAIN_REACH = 0.997;
 /** The most damp can raise a grain's wetness in one step (about 0.7 s from dry to soaked). */
 const SAND_SEEP_PER_STEP = 1 / (0.7 * 120);
 
+/**
+ * Rebound damping (see reboundDamping), and the squeeze (density over resting density) over
+ * which it comes in. (Not from 1.25: the bottom of a body of water at rest is squeezed about
+ * that much by its own weight, and the damping then took the life out of every slosh.)
+ */
+const REBOUND_DAMPING = 60;
+const REBOUND_FROM = [1.4, 1.8];
+/**
+ * Damping of sloshing (see sloshDamping), and the amount of water around (in rest densities)
+ * over which it comes in: none for spray, all of it in a body of water. With the box's clock at
+ * twice real time, this leaves a slosh about two seconds (more, and testers called the water
+ * dead within a second; none, about three).
+ */
+const SLOSH_DAMPING = 0.5;
+const SLOSH_WITHIN = [0.6, 0.9];
 /** A thick liquid's drag fades in between these amounts of liquid around a particle (in rest densities): none for a lone drop, all of it inside a body of liquid. */
 const DRAG_WITHIN = [0.12, 0.4];
 /** How far from a side wall (cells) a thick liquid still feels it. */
 const DRAG_WALL_REACH = 5;
 /** How far from a finger's surface (cells) a thick liquid is free of its drag, to be pushed aside. */
 const THICK_FINGER_REACH = 0.75;
+/** How close to a wall (cells) a thick liquid sticks to it: fully within the first, not at all beyond the second. */
+const STICK_WITHIN = [0.6, 1.3];
 /** A thick liquid counts as held up (and is dragged) once this much of it lies underneath, in rest densities. */
 const HELD_BY_BELOW = [0.1, 0.45];
 /** A thick liquid's cohesion fades out between these amounts of liquid around a particle: all of it at the surface, none deep inside. */
@@ -199,7 +227,15 @@ export class FluidSolver {
 
   /** Gravity in cells per second squared, in the container's own frame. */
   readonly gravity = uniform(new THREE.Vector3(0, -200, 0));
-  readonly stiffness = uniform(50);
+  /**
+   * How hard water and sand push back when squeezed past their resting density. At 50 they
+   * were three times as dense at rest as in motion: a bed of sand was squashed to a third of its
+   * volume under its own weight and swelled back to full size whenever it moved, so a falling
+   * mass ballooned, and testers saw sand swell to three times its size while moving. Real sand
+   * and water hardly compress. Far stiffer than this, the solver cannot keep up with the
+   * push in one step (at 3000, resting grains began to jitter).
+   */
+  readonly stiffness = uniform(1200);
   readonly restDensity = uniform(1.5);
   readonly viscosity = uniform(0.1);
 
@@ -224,6 +260,12 @@ export class FluidSolver {
    * A drop on its own, in the air, is not held back: it falls freely, as a drop of honey does.
    */
   readonly drag = uniform(0);
+  /** Damping (per second) of a thick liquid touching a wall: see "Adhesion" in the kernel. */
+  readonly adhesion = uniform(0);
+  /** Damping (per second) of squeezed liquid moving against gravity: see "Rebound" in the kernel. */
+  readonly reboundDamping = uniform(REBOUND_DAMPING);
+  /** Damping (per second) of a body of liquid's sideways motion: see "Slosh" in the kernel. */
+  readonly sloshDamping = uniform(SLOSH_DAMPING);
   /**
    * More drag (per second) for each unit of how fast the liquid's motion changes from place to
    * place (per second). In a thick liquid a small feature moves far more slowly than a large
@@ -345,6 +387,10 @@ export class FluidSolver {
       // Sand only. How firmly the grain holds its place, 0 to 1: 0 is loose sand, 1 is sand a
       // finger has pressed against, which keeps its shape the way damp sand does.
       firm: { type: 'float' },
+      // Sand only. How much the grain is suspended in water, 0 to 1: in water and resting on
+      // nothing (sinking, or stirred up). The drawing shows such sand as a thin scatter and a
+      // haze in the water rather than as a bed. (It fills the struct's last free float.)
+      loose: { type: 'float' },
     });
 
     // Sand goes in first, against the -Y end; the water starts on top of it.
@@ -664,6 +710,7 @@ export class FluidSolver {
               waterNear.addAssign(waterHere);
               waterPull.addAssign(cellDist.mul(waterHere));
               if (options.thickLiquid) {
+                // (How much liquid lies underneath, for honey's drag.)
                 const below = max(height.negate(), 0).toConst('below');
                 waterBelow.addAssign(waterHere.mul(below));
                 reachBelow.addAssign(below.mul(weight));
@@ -737,10 +784,36 @@ export class FluidSolver {
             const under = waterBelow.div(max(reachBelow, 0.0001)).div(this.restDensity);
             heldUp = max(smoothstep(HELD_BY_BELOW[0], HELD_BY_BELOW[1], under), onFloor);
           }
+          // Adhesion: honey touching any wall, the glass included, sticks to it, held up or not.
+          // Without it honey drained off the walls and the glass and left them perfectly clean;
+          // real honey leaves a film that creeps down slowly.
+          const toWall = min(min(min(position.x.sub(gridMin.x), gridMax.x.sub(position.x)), min(position.y.sub(gridMin.y), gridMax.y.sub(position.y))),
+            min(position.z.sub(gridMin.z), gridMax.z.sub(position.z)));
+          damping.addAssign(this.adhesion.mul(float(1).sub(smoothstep(STICK_WITHIN[0], STICK_WITHIN[1], toWall))).mul(free));
           damping.addAssign(this.drag.mul(clinging).add(this.shearDrag.mul(shear)).mul(free).mul(heldUp).mul(smoothstep(this.restDensity.mul(DRAG_WITHIN[0]), this.restDensity.mul(DRAG_WITHIN[1]), waterNear)));
         }
         const keep = exp(damping.mul(this.dt).negate()).toConst('keep');
         velocity.mulAssign(keep);
+        if (!solid && !granular) {
+          // Slosh. Water in a box this small loses a slosh within a swing or two (the walls are
+          // close all round); left to the damping above it swung back and forth for eight
+          // seconds. Damping it all harder slows falls too, and they already look slow, so only
+          // the sideways motion of a body of water is damped: a slosh is mostly sideways, a
+          // fall is along gravity, and loose drops are left alone.
+          const bulk = smoothstep(this.restDensity.mul(SLOSH_WITHIN[0]), this.restDensity.mul(SLOSH_WITHIN[1]), waterNear);
+          const sideways = velocity.sub(up.mul(dot(velocity, up)));
+          velocity.subAssign(sideways.mul(float(1).sub(exp(this.sloshDamping.mul(this.dt).negate()))).mul(bulk));
+
+          // Rebound. Water striking the floor (or the lid of an upturned box) is squeezed for a
+          // moment, and the solver hands all of that back: one second after the box was turned
+          // over, the whole body of water was flying back the way it came, and came down as rain.
+          // Real water loses nearly all of it. So water squeezed well past its resting density
+          // that is moving against gravity is slowed. (Water at rest is squeezed by its own
+          // weight too, but it is not moving.)
+          const squeezed = smoothstep(REBOUND_FROM[0], REBOUND_FROM[1], waterNear.add(sandNear).div(this.restDensity));
+          const rising = max(dot(velocity, up), 0);
+          velocity.subAssign(up.mul(rising.mul(squeezed).mul(float(1).sub(exp(this.reboundDamping.mul(this.dt).negate())))));
+        }
 
         // How much friction lets through (sand only), and a slip added to the position alone:
         // loose sand sinking through water, or water working its way up out of sand.
@@ -797,7 +870,7 @@ export class FluidSolver {
           // them, have almost no hold, so a cliff left by a finger wears back to a slope.
           const drowned = smoothstep(0.2, 0.5, waterNear.div(max(waterNear.add(sandNear), 0.0001)));
           const holding = particle.get('gravityScale').mul(FIRM_HOLD).mul(firm)
-            .mul(float(1).sub(fingerPress(position))).mul(heldUp).mul(this.holdShare).mul(float(1).sub(drowned.mul(0.9)))
+            .mul(float(1).sub(fingerPress(position))).mul(heldUp).mul(this.holdShare).mul(float(1).sub(drowned.mul(0.85)))
             // Dry sand cannot stand in a wall or an arch the way damp sand can: pressed dry, it
             // keeps only a fraction of this hold, and its dent slumps to a bowl (which stays,
             // because the squashed sand under it takes up less room).
@@ -825,6 +898,20 @@ export class FluidSolver {
           // of the grain's position only (not its momentum), so the grain passes down through
           // the water instead of dragging the water down with it.
           slip.assign(up.negate().mul(this.sandSinkSpeed).mul(wet).mul(float(1).sub(resting)).mul(weighted));
+
+          // ...and no faster than sand sinks in water. Sand and water share one velocity here,
+          // so a bed of sand in an upturned box dropped through the water as one slab, as fast
+          // as through air. Real grains in water soon reach a slow sinking speed and rain down
+          // over a second or two. So sand in water that rests on nothing has its downward speed
+          // brought back towards that (sideways it is still carried by the water). This goes for
+          // any sand with water round it, resting or not: within a falling slab every grain
+          // "rests" on the one in front, and only the slab's front was slowed. (A bed lying
+          // under water is not sinking at all, so it is not touched.)
+          const inWater = clamp(waterNear.div(this.restDensity.mul(0.5)), 0, 1).mul(weighted).toConst('inWater');
+          const sinking = dot(velocity, up.negate());
+          const excess = max(sinking.sub(SAND_SINKS_AT_MOST), 0);
+          velocity.subAssign(up.negate().mul(excess.mul(inWater).mul(float(1).sub(exp(float(-SAND_SINK_GRIP).mul(this.dt))))));
+          const suspended = float(1).sub(resting).mul(inWater).toConst('suspended');
 
           // Sand in flight scatters. Nothing in the solver pulls a thrown mass of sand apart, so
           // it sailed through the air in one piece, like a lump of clay. Each fast grain is
@@ -859,6 +946,9 @@ export class FluidSolver {
           const seeped = min(max(around, fromAbove), before.add(SAND_SEEP_PER_STEP));
           const soaked = clamp(waterNear.div(this.restDensity.mul(0.35)), 0, 1);
           particle.get('wet').assign(clamp(max(max(dried, seeped), soaked), 0, 1));
+          // Suspended in water (see `loose`). Sand sinking through water spreads out through it,
+          // and drawn like a bed it filled most of an upturned box as one solid mass.
+          particle.get('loose').assign(suspended);
         } else if (solid) {
           // Bodies are kept rigid on the CPU (see RigidBodies), which reads these two back to
           // work out friction: how much sand each point is resting in, and how much water.
@@ -881,10 +971,17 @@ export class FluidSolver {
           // (A splash is mostly not lone drops but a thin, fast sheet of water, half as dense as
           // a body of it. That counts as loose too, but only while it is moving fast: the still
           // surface of resting water is just as thin, and must stay smooth.)
-          const alone = float(1).sub(smoothstep(this.restDensity.mul(DROP_BELOW[0]), this.restDensity.mul(DROP_BELOW[1]), waterNear));
-          const thin = float(1).sub(smoothstep(this.restDensity.mul(SPRAY_BELOW[0]), this.restDensity.mul(SPRAY_BELOW[1]), waterNear));
+          // (Sand around counts as company too: water mixed with sand that is falling through it
+          // has little water near it, and was drawn as a snow of white spray inside the water.)
+          const company = waterNear.add(sandNear);
+          const alone = float(1).sub(smoothstep(this.restDensity.mul(DROP_BELOW[0]), this.restDensity.mul(DROP_BELOW[1]), company));
+          const thin = float(1).sub(smoothstep(this.restDensity.mul(SPRAY_BELOW[0]), this.restDensity.mul(SPRAY_BELOW[1]), company));
           const fast = smoothstep(SPRAY_SPEED[0], SPRAY_SPEED[1], velocity.length());
-          particle.get('firm').assign(max(alone, thin.mul(fast)).mul(this.sprays));
+          // (A lone drop lying still, on the glass or a wall, is not spray: drawn as flying drops,
+          // the thin edge of water lying on the back wall was a band of white specks. Left in
+          // the surface, it is drawn with the rest of the thin water, as beads on the glass.)
+          const moving = smoothstep(DROP_MOVING[0], DROP_MOVING[1], velocity.length());
+          particle.get('firm').assign(max(alone.mul(moving), thin.mul(fast)).mul(this.sprays));
         }
 
         particle.get('C').assign(B.mul(4).mul(keep).mul(held));
@@ -909,9 +1006,17 @@ export class FluidSolver {
         ).toConst('awake');
 
         // Move, stopping dead at the walls: whatever part of the motion would leave the box is removed.
-        const next = clamp(position.add(velocity.mul(this.dt)), gridMin, gridMax).toConst('next');
+        // Each particle stops at a wall a little short of it, by a distance of its own. Stopped
+        // all at the same place, a mass of water slammed into the floor (turned over and back)
+        // was pressed flat into one sheet lying exactly on it; particles in one place always
+        // get the same velocity, so the sheet never came apart again, and its crushed water
+        // kept the whole tank boiling. (Not bodies, which are kept in shape from outside.)
+        const standOff = solid ? float(0) : fract(sin(float(instanceIndex).mul(91.3458)).mul(47453.5453)).mul(WALL_STAND_OFF).toConst('standOff');
+        const low = gridMin.add(standOff).toConst('low');
+        const high = gridMax.sub(standOff).toConst('high');
+        const next = clamp(position.add(velocity.mul(this.dt)), low, high).toConst('next');
         velocity.assign(next.sub(position).div(this.dt));
-        const moved = clamp(mix(position, next, awake).add(slip.mul(this.dt)), gridMin, gridMax).toConst('moved');
+        const moved = clamp(mix(position, next, awake).add(slip.mul(this.dt)), low, high).toConst('moved');
 
         particle.get('position').assign(moved);
         particle.get('velocity').assign(velocity);
