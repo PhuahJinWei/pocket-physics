@@ -149,8 +149,14 @@ export class Tilt {
     const angle = FROM_DIR.angleTo(TO_DIR);
     if (angle > 1e-4) {
       AXIS.crossVectors(FROM_DIR, TO_DIR);
-      // Exactly opposite: any axis across will do.
-      if (AXIS.lengthSq() < 1e-8) AXIS.set(1, 0, 0).cross(FROM_DIR).lengthSq() < 1e-8 && AXIS.set(0, 1, 0).cross(FROM_DIR);
+      // Exactly opposite: turn end over end, through the back wall, the way a phone is turned
+      // over. (Turning about the screen's normal, as this used to, swung "down" through one side
+      // wall on every flip, so all of it ran down the left wall and peeled off at a slant.)
+      if (AXIS.lengthSq() < 1e-8) {
+        AXIS.crossVectors(SCREEN_NORMAL, FROM_DIR);
+        // (Flat on its back to face down: then turn it over sideways.)
+        if (AXIS.lengthSq() < 1e-8) AXIS.set(0, 1, 0);
+      }
       FROM_DIR.applyAxisAngle(AXIS.normalize(), angle * share);
     }
     this.gravity.copy(FROM_DIR).multiplyScalar(from + (to - from) * share);
@@ -236,3 +242,5 @@ const TARGET = new THREE.Vector3();
 const FROM_DIR = new THREE.Vector3();
 const TO_DIR = new THREE.Vector3();
 const AXIS = new THREE.Vector3();
+/** Out of the screen, towards the viewer. */
+const SCREEN_NORMAL = new THREE.Vector3(0, 0, 1);
