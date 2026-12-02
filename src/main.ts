@@ -164,10 +164,26 @@ function viewSize(): ViewSize {
   const h = window.innerHeight;
   if (isHandheld && w > h) {
     // The page has rotated to landscape. Keep rendering in the device's portrait frame.
-    const angle = screen.orientation?.angle ?? 90;
-    return { width: h, height: w, rotation: -angle };
+    return { width: h, height: w, rotation: -pageTurn() };
   }
   return { width: w, height: h, rotation: 0 };
+}
+
+/**
+ * How far the page has turned to stay upright, in degrees: 90 when the phone has been turned
+ * anticlockwise (its top to the left), -90 (or 270) when turned clockwise.
+ *
+ * `window.orientation` first. It is old, but iPhones and Android phones agree on it. The newer
+ * `screen.orientation.angle` does not mean the same on both: turned clockwise, an iPhone reads
+ * 90 where Android reads 270 (WebKit bug 254863, closed because the spec allows either), and
+ * taken the Android way it turned the picture the wrong way round on iPhones, upside down
+ * against the phone, so every tilt seemed reversed. (Before iOS 16.4 there is no
+ * `screen.orientation` at all, and the old guess of 90 was wrong for one of the two ways.)
+ */
+function pageTurn(): number {
+  const legacy = (window as unknown as { orientation?: unknown }).orientation;
+  if (typeof legacy === 'number') return legacy;
+  return screen.orientation?.angle ?? 90;
 }
 
 function fatal(message: string): void {
@@ -409,6 +425,7 @@ async function boot(): Promise<void> {
     }, 700);
   });
   screen.orientation?.addEventListener('change', layout);
+  window.addEventListener('orientationchange', layout);
 
   // ---- input ------------------------------------------------------------------------------
 

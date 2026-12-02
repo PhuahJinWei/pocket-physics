@@ -12,6 +12,16 @@ interface MotionEventWithPermission {
 }
 
 const STANDARD_GRAVITY = 9.80665;
+/**
+ * Readings that have to agree, net, before the motion sensor's sign is taken as known (see
+ * checkSign): about a third of a second of them. Only readings taken while the phone is not
+ * being shaken count (its pull within SIGN_STILL of 1 g), and only clear ones (SIGN_CLEAR).
+ */
+const SIGN_VOTES = 20;
+const SIGN_STILL = 0.2;
+const SIGN_CLEAR = 0.5;
+/** The orientation sensor's last reading counts for this long (ms) when checking a motion reading against it. */
+const SIGN_FRESH_MS = 250;
 const MAX_TILT = THREE.MathUtils.degToRad(90);
 const KNOB_KEY_SPEED = 1.3; // knob travel per second while a key is held
 /** A key starts at this share of that speed and reaches all of it after KEY_RAMP seconds: a tap nudges, a hold swings. */
@@ -29,7 +39,7 @@ export class Tilt {
    */
   override: THREE.Vector3 | null = null;
 
-  /** True on iOS, where the sensors only start after the user taps and grants permission. */
+  /** True where the sensors only start after the user taps and grants permission (iOS, and now Chrome too). */
   readonly needsPermission: boolean;
 
   /**
@@ -42,7 +52,13 @@ export class Tilt {
   private readonly knob = new THREE.Vector2(0, -0.45); // x right, y up, length <= 1
   private readonly keys = new Set<string>();
   private readonly sensorGravity = new THREE.Vector3();
-  private readonly flipSensor: boolean;
+  /** Whether the motion sensor reports which way is down (true) or the opposite (false). See checkSign. */
+  private flipSensor: boolean;
+  /** Settled for good: by `?flip=`, or by enough readings agreeing (see checkSign). */
+  private signKnown: boolean;
+  private signVotes = 0;
+  /** The orientation sensor's last tilt reading, in radians, and when it came (ms). */
+  private readonly lastTilt = { beta: 0, gamma: 0, at: -Infinity };
   /** How long a steering key has been held, in seconds. */
   private keyHeld = 0;
   private readonly joystickEl: HTMLDivElement;
@@ -52,10 +68,17 @@ export class Tilt {
     const motionEvent = (window as unknown as { DeviceMotionEvent?: MotionEventWithPermission }).DeviceMotionEvent;
     this.needsPermission = typeof motionEvent?.requestPermission === 'function';
 
-    // The spec (and Android) report +9.8 on Z for a phone lying face up; iOS reports -9.8.
-    // `?flip=1` in the URL inverts the guess if water ever falls "up" on a device.
-    const override = new URLSearchParams(location.search).get('flip') === '1';
-    this.flipSensor = this.needsPermission !== override;
+    // The spec (and Android) report +9.8 on Z for a phone lying face up; iOS reports -9.8. That
+    // is only the first guess: it is checked against the orientation sensor (see checkSign).
+    // (iOS is told by its name, not by `requestPermission`, which iOS once had alone: Chrome has
+    // it too now, and every Android phone was taken for an iPhone, its tank turned upside down.)
+    // `?flip=1` in the URL inverts the guess and turns the check off; `?flip=0` keeps the guess.
+    const ios = /iPhone|iPad|iPod/.test(navigator.userAgent)
+      // (An iPad asking for the desktop site calls itself a Mac, but a Mac has no touch screen.)
+      || (navigator.userAgent.includes('Macintosh') && navigator.maxTouchPoints > 1);
+    const flip = new URLSearchParams(location.search).get('flip');
+    this.flipSensor = ios !== (flip === '1');
+    this.signKnown = flip === '1' || flip === '0';
 
     this.joystickEl = document.createElement('div');
     this.joystickEl.className = 'joystick';
@@ -68,7 +91,10 @@ export class Tilt {
     this.bindKeys();
 
     // Android and other browsers deliver motion events without asking.
-    if (!this.needsPermission) window.addEventListener('devicemotion', this.onMotion);
+    if (!this.needsPermission) {
+      window.addEventListener('devicemotion', this.onMotion);
+      window.addEventListener('deviceorientation', this.onOrientation);
+    }
 
     this.gravityFromKnob(this.gravity);
     this.drawKnob();
@@ -80,12 +106,21 @@ export class Tilt {
     if (!motionEvent) return 'unavailable';
 
     if (typeof motionEvent.requestPermission === 'function') {
+      // (Both asked for at once, inside the tap: iOS shows one prompt for the two. The
+      // orientation sensor is only for checking the motion sensor's sign, so without it the
+      // tank still works, on the first guess.)
+      const orientationEvent = (window as unknown as { DeviceOrientationEvent?: MotionEventWithPermission }).DeviceOrientationEvent;
+      const motionAsked = motionEvent.requestPermission();
+      const orientationAsked = typeof orientationEvent?.requestPermission === 'function'
+        ? orientationEvent.requestPermission().catch(() => 'denied' as const)
+        : Promise.resolve('denied' as const);
       try {
-        const result = await motionEvent.requestPermission();
+        const result = await motionAsked;
         if (result !== 'granted') return 'denied';
       } catch {
         return 'denied';
       }
+      if ((await orientationAsked) === 'granted') window.addEventListener('deviceorientation', this.onOrientation);
     }
 
     window.addEventListener('devicemotion', this.onMotion);
@@ -179,6 +214,7 @@ export class Tilt {
     const a = event.accelerationIncludingGravity;
     if (!a || a.x === null || a.y === null || a.z === null) return;
 
+    if (!this.signKnown) this.checkSign(a.x, a.y, a.z);
     const sign = this.flipSensor ? 1 : -1;
     this.sensorGravity.set(a.x, a.y, a.z).multiplyScalar(sign / STANDARD_GRAVITY);
 
@@ -188,6 +224,40 @@ export class Tilt {
       this.joystickEl.style.display = 'none';
     }
   };
+
+  private readonly onOrientation = (event: DeviceOrientationEvent): void => {
+    if (event.beta === null || event.gamma === null) return;
+    this.lastTilt.beta = THREE.MathUtils.degToRad(event.beta);
+    this.lastTilt.gamma = THREE.MathUtils.degToRad(event.gamma);
+    this.lastTilt.at = performance.now();
+  };
+
+  /**
+   * Which way does the motion sensor point? The spec says a phone lying face up reads +9.8 on
+   * Z (the push of the table, upwards); iOS has long read -9.8 (the pull of gravity, down), and
+   * a guess by platform turns the tank upside down on any phone that does the other thing. The
+   * orientation sensor's tilt (beta, front to back, and gamma, side to side) means the same on
+   * every phone, so the down it implies is compared with each still reading, and once enough
+   * readings agree the sign is settled for good.
+   */
+  private checkSign(x: number, y: number, z: number): void {
+    if (performance.now() - this.lastTilt.at > SIGN_FRESH_MS) return;
+    const length = Math.hypot(x, y, z);
+    if (Math.abs(length / STANDARD_GRAVITY - 1) > SIGN_STILL) return;
+    // Down, in the phone's own frame, for this tilt (from the spec's order of turns: alpha about
+    // Z, then beta about X, then gamma about Y): (0, -1, 0) held upright, (0, 0, -1) face up.
+    const { beta, gamma } = this.lastTilt;
+    const downX = Math.cos(beta) * Math.sin(gamma);
+    const downY = -Math.sin(beta);
+    const downZ = -Math.cos(beta) * Math.cos(gamma);
+    // +1: the reading points down (as on iOS); -1: it points up (as the spec says).
+    const agreement = (x * downX + y * downY + z * downZ) / length;
+    if (Math.abs(agreement) < SIGN_CLEAR) return;
+    this.signVotes += Math.sign(agreement);
+    if (Math.abs(this.signVotes) < SIGN_VOTES) return;
+    this.signKnown = true;
+    this.flipSensor = this.signVotes > 0;
+  }
 
   private bindJoystick(): void {
     const el = this.joystickEl;
