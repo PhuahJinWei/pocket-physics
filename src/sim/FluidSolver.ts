@@ -16,6 +16,7 @@ import {
   float, int, ivec3, vec3, vec4, mat3,
   atomicStore, atomicAdd, atomicLoad,
   abs, max, min, pow, clamp, mix, select, smoothstep, step, exp, dot, fract, sin, floor,
+  vec2,
 } from 'three/tsl';
 
 // TSL node types are deliberately loose here: the node graph is checked by the
@@ -143,15 +144,22 @@ const GRAINS_DIFFER_FROM = [4, 15];
 /**
  * Hanging (see the kernel): a wall counts as overhead when "up" points at it this much (the
  * cosine of the angle from straight up); sand within HANG_REACH cells of it clings for up to
- * HANG_SECONDS (of the box's time) after it came overhead, the reach differing between chunks
+ * HANG_SECONDS (of the box's time) after it came overhead, the time differing between patches
  * HANG_CHUNK cells across. (Longer, testers saw a crust stuck to the lid and a stone hanging
  * in mid-air with it.)
  */
 const HANG_OVERHEAD = 0.7;
-const HANG_REACH = 7;
-const HANG_SECONDS = 0.4;
+const HANG_REACH = 40;
+const HANG_SECONDS = 0;
 const HANG_CHUNK = 3;
 const SAND_SINK_GRIP = 30;
+/** Sand underneath moving slower than the first speed (cells per second) is taken as still for friction; from the second, friction acts against its motion (see the kernel). */
+const SUPPORT_MOVING = [3, 10];
+/** Sand in water counts as suspended only with less sand than this around it: fully below the first share of resting density, not at all above the second. */
+const SUSPENDED_BELOW = [0.45, 0.8];
+/** Sand's rebound damping (per second; see the kernel), and the squeeze (density over its resting density) over which it comes in. */
+const SAND_REBOUND_DAMPING = 80;
+const SAND_REBOUND_FROM = [1.15, 1.4];
 /** Share of the pressed-sand hold that dry sand has (damp sand has all of it). */
 const DRY_HOLD = 0.15;
 /** Sand faster than this (cells per second) is in flight: not at all below the first, fully from the second. */
@@ -325,7 +333,12 @@ export class FluidSolver {
    */
   readonly sandFriction = uniform(0.5);
   /** How fast a loose grain sinks through water (and trapped water rises through sand), in cells per second. */
-  readonly sandSinkSpeed = uniform(12);
+  // (At 12, sand that landed in water after a flip lay swollen to twice its depth, half water,
+  // for about 3 seconds before it packed down; at 50 it packs within half a second of landing,
+  // as real sand does, and resting beds are no less steady.)
+  readonly sandSinkSpeed = uniform(50);
+  /** See HANG_SECONDS. */
+  readonly hangSeconds = uniform(HANG_SECONDS);
   /** Damping rate (per second) for fast-moving sand. Sand loses energy far quicker than water. */
   readonly sandFlowDamping = uniform(2.5);
   /**
@@ -554,10 +567,15 @@ export class FluidSolver {
       vy.assign(v.y);
       vz.assign(v.z);
 
-      // Cells inside the walls carry no velocity through the wall.
-      If(x.lessThan(int(WALL)).or(x.greaterThan(int(gx - WALL - 1))), () => { vx.assign(0); });
-      If(y.lessThan(int(WALL)).or(y.greaterThan(int(gy - WALL - 1))), () => { vy.assign(0); });
-      If(z.lessThan(int(WALL)).or(z.greaterThan(int(gz - WALL - 1))), () => { vz.assign(0); });
+      // Cells inside the walls carry no velocity into the wall. Away from it they may: zeroing
+      // that too held anything lying against a wall back from leaving it, so the side of an
+      // upturned bed that had lain on the floor came away last and the bed fell stretched out.
+      If(x.lessThan(int(WALL)), () => { vx.assign(max(vx, 0)); });
+      If(x.greaterThan(int(gx - WALL - 1)), () => { vx.assign(min(vx, 0)); });
+      If(y.lessThan(int(WALL)), () => { vy.assign(max(vy, 0)); });
+      If(y.greaterThan(int(gy - WALL - 1)), () => { vy.assign(min(vy, 0)); });
+      If(z.lessThan(int(WALL)), () => { vz.assign(max(vz, 0)); });
+      If(z.greaterThan(int(gz - WALL - 1)), () => { vz.assign(min(vz, 0)); });
 
       // The fourth value is how much sand is in the cell, which sand and water both need below.
       cellBufferFloat.element(instanceIndex).assign(vec4(vx, vy, vz, decode(atomicLoad(cell.get('sand')))));
@@ -629,6 +647,10 @@ export class FluidSolver {
         // Packed sand takes up less room, so the density at which it starts to push back is higher.
         const packing: N = (granular ? particle.get('packing') : float(1)).toConst('packing');
         // Stiff equation of state: pressure rises steeply once the material is squeezed past rest density.
+        // (A settled bed of sand is squeezed to about 1.6 times its resting density by its own
+        // weight, and springs out to twice its depth when that weight comes off. Dropping its
+        // push once its pressure fell below the settled one did not stop that, and without the
+        // rebound damping below to hide it, it made resting beds churn.)
         const pressure: N = max(0.0, pow(density.div(this.restDensity.mul(packing)), 5.0).sub(1).mul(this.stiffness)).toConst('pressure');
 
         if (granular) {
@@ -703,6 +725,8 @@ export class FluidSolver {
         const dampAbove = float(0).toVar('dampAbove');
         const reachAbove = float(0).toVar('reachAbove');
         const reachBelow = float(0).toVar('reachBelow');
+        // (Sand only.) The velocity of the sand underneath, weighted by how much of it there is.
+        const supportVel = vec3(0).toVar('supportVel');
 
         forEachNeighbour(({ gx, gy, gz }) => {
           const weight = weights.element(gx).x.mul(weights.element(gy).y).mul(weights.element(gz).z);
@@ -748,6 +772,7 @@ export class FluidSolver {
               const waterHere = decode(atomicLoad(cell.get('water'))).toConst('waterHere');
               const dampHere = decode(atomicLoad(cell.get('damp'))).toConst('dampHere');
               sandBelow.addAssign(sandHere.mul(below));
+              supportVel.addAssign(gridValue.xyz.mul(sandHere.mul(below)));
               reachBelow.addAssign(below);
               waterNear.addAssign(waterHere.mul(weight));
               waterBelow.addAssign(waterHere.mul(below));
@@ -839,7 +864,6 @@ export class FluidSolver {
           const rising = max(dot(velocity, up), 0);
           velocity.subAssign(up.mul(rising.mul(squeezed).mul(float(1).sub(exp(this.reboundDamping.mul(this.dt).negate())))));
         }
-
         // How much friction lets through (sand only), and a slip added to the position alone:
         // loose sand sinking through water, or water working its way up out of sand.
         const held = float(1).toVar('held');
@@ -915,8 +939,32 @@ export class FluidSolver {
           const sandWeight = sandNear.mul(particle.get('gravityScale'));
           const ownShare = pow(sandWeight.div(max(sandWeight.add(waterNear), 0.0001)), this.sandFaceSoftness);
           const grip = pull.mul(pressing.mul(friction).mul(ownShare).add(holding)).mul(resting).mul(this.dt);
-          held.assign(max(float(0), float(1).sub(grip.div(max(velocity.length(), 0.0001)))));
-          velocity.mulAssign(held);
+          // Friction is between grains: it slows a grain towards the sand it rests on, not towards
+          // standing still. Taken against standing still, every grain in a falling mass "rested"
+          // on the one in front and was braked, while the front fell freely, so an upturned bed
+          // stretched out like dough as it fell. (The sand underneath is taken as it will move
+          // this step, gravity included; a resting bed then counts as still. Only sand underneath
+          // that is clearly falling counts, so a resting bed's faint jitter does not make it creep.
+          // And only its fall: taken whole, it also let sand landing in a heap spring back off it,
+          // and the whole bed bounced like rubber.)
+          const supportFall = max(dot(supportVel.div(max(sandBelow, 0.0001)).add(this.gravity.mul(this.dt).mul(particle.get('gravityScale'))), up.negate()), 0);
+          const carriedBy = smoothstep(0.2, 0.5, sandUnder).mul(float(1).sub(onFloor)).mul(smoothstep(SUPPORT_MOVING[0], SUPPORT_MOVING[1], supportFall));
+          const support = up.negate().mul(supportFall.mul(carriedBy)).toConst('support');
+          const relative = velocity.sub(support).toConst('relative');
+          held.assign(max(float(0), float(1).sub(grip.div(max(relative.length(), 0.0001)))));
+          velocity.assign(support.add(relative.mul(held)));
+
+          // Rebound. Sand landing in a heap is squeezed for a moment, and the solver sprang the
+          // whole bed back off the lid of an upturned box, half its depth, like rubber. Real sand
+          // keeps none of the blow (the grains rub it away), so squeezed sand has its motion
+          // along gravity damped, both ways. (Only the rebound, the way water does it, worked
+          // as a pump: the bed ended crushed to two and a half times its density and churned
+          // inside. Damped against the sand underneath instead of standing still, which would
+          // let a squeezed bed fall faster, it churned at rest: slow convection, unchecked.)
+          const squeezed = smoothstep(SAND_REBOUND_FROM[0], SAND_REBOUND_FROM[1], waterNear.add(sandNear).div(this.restDensity.mul(packing)));
+          const along = dot(velocity, up);
+          velocity.subAssign(up.mul(along.mul(squeezed).mul(float(1).sub(exp(float(-SAND_REBOUND_DAMPING).mul(this.dt))))));
+
 
           // Once pressed sand is flowing it shakes loose again, like any disturbed sand. So does
           // all of it when the box is turned well away from how it stood when it was pressed.
@@ -935,21 +983,28 @@ export class FluidSolver {
           // in lumps and then rains off in streams. Every grain let go at once and the whole bed
           // fell as one even slab. (Turned slowly, sand slides off a wall long before the wall is
           // overhead, so this does not hold up sand that should have slid.)
+          // Each patch of the wall (HANG_CHUNK cells across) lets go at a time of its own, and the
+          // whole depth of sand below that patch goes with it, so the bed comes away in lumps.
+          // (Letting go by distance from the wall, the far side first, stretched the bed out like
+          // dough the moment it was turned over.)
           const chunk: N = (floor as N)(position.div(HANG_CHUNK));
-          const chunkShare = fract(sin(dot(chunk, vec3(12.9898, 78.233, 37.719))).mul(43758.5453));
-          const reach = mix(HANG_REACH * 0.35, HANG_REACH, chunkShare);
           const packedHere = smoothstep(this.restDensity.mul(0.6), this.restDensity.mul(0.9), sandNear);
           const hanging = float(0).toVar('hanging');
+          const across = { x: ['y', 'z'], y: ['x', 'z'], z: ['x', 'y'] } as const;
           for (const axis of ['x', 'y', 'z'] as const) {
             const toLow = position[axis].sub(gridMin[axis]);
             const toHigh = gridMax[axis].sub(position[axis]);
             const gap = select(up[axis].greaterThan(0), toHigh, toLow);
             const since = select(up[axis].greaterThan(0), this.overheadHigh[axis], this.overheadLow[axis]);
-            const near = clamp(float(1).sub(gap.div(reach)), 0, 1);
-            const holdFor = near.mul(HANG_SECONDS).mul(mix(0.5, 1.0, ownSize));
+            const [a, b] = across[axis];
+            const patchShare = fract(sin(dot(vec2(chunk[a], chunk[b]), vec2(12.9898, 78.233))).mul(43758.5453));
+            const near = float(1).sub(smoothstep(HANG_REACH * 0.7, HANG_REACH, gap));
+            const holdFor = near.mul(this.hangSeconds).mul(mix(0.6, 1.0, patchShare)).mul(mix(0.9, 1.0, ownSize));
             hanging.assign(max(hanging, float(1).sub(smoothstep(holdFor.mul(0.7), holdFor, since)).mul(since.greaterThan(0).select(1.0, 0.0)).mul(near.greaterThan(0).select(1.0, 0.0))));
           }
-          velocity.mulAssign(float(1).sub(hanging.mul(packedHere)));
+          // (Dry sand only. Sand under water hung there while the water fell away from it.)
+          const dryHere = float(1).sub(smoothstep(0.15, 0.4, waterNear.div(this.restDensity)));
+          velocity.mulAssign(float(1).sub(hanging.mul(packedHere).mul(dryHere)));
 
           // (Larger grains sink faster: see ownSize.)
           const sinksAtMost = mix(SAND_SINKS_AT_MOST * (1 - GRAINS_DIFFER), SAND_SINKS_AT_MOST * (1 + GRAINS_DIFFER), ownSize);
@@ -967,7 +1022,10 @@ export class FluidSolver {
           const sinking = dot(velocity, up.negate());
           const excess = max(sinking.sub(sinksAtMost), 0);
           velocity.subAssign(up.negate().mul(excess.mul(inWater).mul(float(1).sub(exp(float(-SAND_SINK_GRIP).mul(this.dt))))));
-          const suspended = float(1).sub(resting).mul(inWater).toConst('suspended');
+          // (Only thinly spread sand is suspended. A dense lump falling through the water, a bed
+          // the box was just turned off, is still a lump: counted in, it was drawn as a thin haze.)
+          const sparse = float(1).sub(smoothstep(this.restDensity.mul(SUSPENDED_BELOW[0]), this.restDensity.mul(SUSPENDED_BELOW[1]), sandNear));
+          const suspended = float(1).sub(resting).mul(inWater).mul(sparse).toConst('suspended');
 
           // Sand in flight scatters. Nothing in the solver pulls a thrown mass of sand apart, so
           // it sailed through the air in one piece, like a lump of clay. Each fast grain is

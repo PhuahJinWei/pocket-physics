@@ -270,7 +270,10 @@ function stoneMaterial(look: StoneLook, wetness: N, submerged: N, offset: number
     const wetHere = smoothstep(dry.mul(0.75), dry.mul(0.75).add(0.25), wetness);
     // (A little rougher in the pits, a little smoother on the paler grains.)
     const own = clamp(roughness.add(pit.mul(0.15)).add(fine.mul(0.06)), 0.05, 1);
-    return mix(own, 0.14, wetHere);
+    // (Glossy only out of the water. Under water a stone hardly reflects at all, water and
+    // stone bending light about alike; glossy there, it mirrored the pale room round it and a
+    // grey stone looked like blue glass.)
+    return mix(own, 0.14, wetHere.mul(float(1).sub(smoothstep(0.2, 0.6, submerged))));
   })();
 
   // A wet stone's sheen. Glossy alone is not enough: the box is lit by one sun direction, which

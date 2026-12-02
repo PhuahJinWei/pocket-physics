@@ -202,10 +202,12 @@ const THICKNESS_PER_CELL = 1.4;
 const THINNEST_WATER = THIN_ON ? 0.3 : 1.6;
 
 /** Sand seen through water: how much lighter it is than wet sand in air, and how much clearer the water over it. */
-const SAND_UNDER_WATER_LIFT = 1.1;
+const SAND_UNDER_WATER_LIFT = 0.9;
 const SAND_UNDER_WATER_CLEAR = 0.28;
 /** However deep the water, sand under it is never tinted more than this much water would (it went near-black). */
 const SAND_UNDER_WATER_DEEPEST = 1.3;
+/** A solid thing this far (cells) in front of the back wall is seen through clear water like sand: not at all nearer the wall than the first value, fully from the second. */
+const SOLID_BEFORE_BACK = [1.0, 2.5];
 
 /** Cloudy water (see sandHaze): the sand amount over which haze comes in, and over which it gives way to sand drawn as a bed; its colour and the most it covers. */
 // (From 0.15, a single clump made a soft beige disc of haze in the water.)
@@ -367,6 +369,8 @@ export class WaterRenderer {
   private readonly aspect = uniform(1);
   private readonly cameraNear = uniform(1);
   private readonly cameraFar = uniform(1000);
+  /** How far the back wall is from the camera (cells along the view), set every frame. */
+  private readonly backDistance = uniform(100);
 
   constructor(private readonly source: WaterSource) {
     const hdr = { type: THREE.HalfFloatType, magFilter: THREE.LinearFilter, minFilter: THREE.LinearFilter };
@@ -611,6 +615,7 @@ export class WaterRenderer {
     rippleSources: readonly RippleSource[],
   ): void {
     // (The scene includes the loose drops: see `spray`.)
+    this.backDistance.value = camera.position.z - this.boxMin.value.z;
     renderer.setRenderTarget(this.sceneTarget);
     renderer.render(scene, camera);
 
@@ -837,10 +842,17 @@ export class WaterRenderer {
           ? this.source.sandMask(seenAt, select(landsBehind, bentDistance, sceneDistance))
           : float(0);
         const behind = texture(sceneTexture, seenAt).rgb.mul(mix(1.0, SAND_UNDER_WATER_LIFT, overSand));
+        // Anything else solid in the water (a stone, the figure), short of the back wall, is seen
+        // through the same nearly clear water as the sand. Tinted like the water's full depth, a
+        // grey stone came out pale icy blue, like glass, beside sand that was hardly tinted, and
+        // turned to stone the moment a finger pushed the water off it.
+        const solidInWater = smoothstep(SOLID_BEFORE_BACK[0], SOLID_BEFORE_BACK[1],
+          this.backDistance.sub(select(landsBehind, bentDistance, sceneDistance)));
+        const seenClear = max(overSand, solidInWater);
 
         // Water absorbs red fastest, then green: thin water is clear, deep water is blue.
         const tinting = THIN_ON ? thickness.mul(smoothstep(look.tintFrom[0], look.tintFrom[1], thickness)) : thickness;
-        const transmittance = exp(vec3(...look.absorb).mul(mix(tinting, min(thickness.mul(SAND_UNDER_WATER_CLEAR), SAND_UNDER_WATER_DEEPEST), overSand)).negate());
+        const transmittance = exp(vec3(...look.absorb).mul(mix(tinting, min(thickness.mul(SAND_UNDER_WATER_CLEAR), SAND_UNDER_WATER_DEEPEST), seenClear)).negate());
         const waterBody = vec3(...look.body);
         // Towards its edge a body of water curves away like a lens and passes less light.
         // (Gently: at 0.72 every hole in the water, round a finger or a carried stone, had a dark

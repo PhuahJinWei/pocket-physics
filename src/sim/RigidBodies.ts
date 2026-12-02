@@ -80,6 +80,9 @@ interface BodyState extends Body {
   held: boolean;
   /** Share of the body's points that lie in water (0 to 1), as last measured. */
   inWater: number;
+  /** Which way was down when the box last turned (more than BEARING_TURN degrees), and the seconds since: see BEARING_DRAG. */
+  steadyDown: THREE.Vector3;
+  steadyFor: number;
 }
 
 /** Keep particles this far inside the walls, so a body never rests with particles pinned on them. */
@@ -132,6 +135,19 @@ const SINK_RESISTED = 12;
 /** For this long after a body comes into sand, its fall is stopped hard (per second, times the share of it in sand). */
 const IMPACT_SECONDS = 0.4;
 const IMPACT_DRAG = 90;
+/**
+ * Bearing. Sand that is lying still carries a thing resting on it: a stone on a dry bed sinks
+ * in a little and stops. The solver's sand gives way like a thick liquid, so stones and the
+ * figure slowly sank to half their depth and more, and a stone lifted out sank back within a
+ * second. So while the box is held steady (turned less than BEARING_TURN degrees for
+ * BEARING_AFTER seconds), a grounded body's sinking is damped this hard (per second), the more
+ * the more of it is in sand: from none below the first share to full from the second. (Not
+ * while the box is turning, when the sand under it may be falling away with it.)
+ */
+const BEARING_DRAG = 40;
+const BEARING_TURN = 3;
+const BEARING_AFTER = 0.3;
+const BEARING_IN_SAND = [0.05, 0.25];
 /** A body falling faster than this (cells per second) is never put to rest. */
 const REST_FALL = 6;
 /** Over how long (seconds) the rest rule averages a body's motion. */
@@ -284,6 +300,8 @@ export class RigidBodies {
         touched: false,
         held: false,
         inWater: 0,
+        steadyDown: new THREE.Vector3(),
+        steadyFor: 0,
       };
       this.states.push(state);
 
@@ -590,6 +608,18 @@ export class RigidBodies {
     state.velocity.multiplyScalar(Math.exp(-SAND_DRAG * state.inSand * seconds));
     state.angularVelocity.multiplyScalar(Math.exp(-SAND_SPIN_DRAG * state.inSand * seconds));
     state.velocity.addScaledVector(down, keptFall);
+    // Bearing (see BEARING_DRAG).
+    if (THREE.MathUtils.radToDeg(down.angleTo(state.steadyDown)) > BEARING_TURN || state.steadyDown.lengthSq() === 0) {
+      state.steadyDown.copy(down);
+      state.steadyFor = 0;
+    } else {
+      state.steadyFor += seconds;
+    }
+    if (!state.afloat && state.steadyFor > BEARING_AFTER) {
+      const bearing = THREE.MathUtils.smoothstep(state.inSand, BEARING_IN_SAND[0], BEARING_IN_SAND[1]);
+      const sinking = Math.max(0, state.velocity.dot(down));
+      state.velocity.addScaledVector(down, -sinking * (1 - Math.exp(-BEARING_DRAG * bearing * seconds)));
+    }
 
     // Afloat: turn the face (the body's own +z) towards the glass (the box's +z).
     if (state.turnsToFace && submerged > 0.15) {

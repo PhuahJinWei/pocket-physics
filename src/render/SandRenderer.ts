@@ -53,6 +53,8 @@ const BLOB_RADIUS = 1.6;
 const FLYING_SPEED = [20, 50];
 /** How much less sand in flight counts towards "how much sand is here". */
 const FLYING_THIN = 0.45;
+/** How much wet sand counts as in flight, as a share (see vFlying). */
+const WET_FLYING = 0.5;
 /** How much less sand suspended in water counts in the "amount" buffer (see the solver's `loose`). */
 const SUSPENDED_THIN = 0.7;
 /**
@@ -142,6 +144,8 @@ const GRAIN_PIXELS = 1.4;
  * still pattern, so a pour or a slide read as one smooth lump of dough.
  */
 const CARRIED_FROM = [1.5, 6];
+/** How much of its surface shading (slope lighting and the darker rim) moving sand keeps. */
+const CARRIED_SURFACE = 0.4;
 /** Steps in which the share of carried grains is stored (see the distance pass). */
 const CARRIED_STEPS = 8;
 
@@ -212,7 +216,10 @@ export class SandRenderer {
     // shade is carried by the particles, the faint mottling it gives moves with the sand.
     const vShade: N = varying(fract(sin(float(instanceIndex).mul(12.9898)).mul(43758.5453)));
     const vWet: N = varying(particle.get('wet'));
-    const vFlying: N = varying(smoothstep(FLYING_SPEED[0], FLYING_SPEED[1], length(particle.get('velocity'))));
+    // (Wet sand counts as in flight only by half. Wet grains hold together in lumps, and a box
+    // of water and sand turned over drops both at once: the sand's speed alone drew the bed,
+    // still a dense lump in the water, as a thin haze of grains.)
+    const vFlying: N = varying(smoothstep(FLYING_SPEED[0], FLYING_SPEED[1], length(particle.get('velocity'))).mul(mix(1.0, WET_FLYING, smoothstep(0.5, 0.9, particle.get('wet')))));
     const vLoose: N = varying(particle.get('loose'));
     const vLingering: N = varying(particle.get('loose').mul(float(1).sub(smoothstep(HAZE_BELOW_SPEED[0], HAZE_BELOW_SPEED[1], length(particle.get('velocity'))))));
     const vCarried: N = varying(smoothstep(CARRIED_FROM[0], CARRIED_FROM[1], length(particle.get('velocity'))));
@@ -553,7 +560,9 @@ export class SandRenderer {
       const edgeShade = mix(EDGE_SHADE, 1.0, smoothstep(0.5, 0.92, surface.a));
       // Even in solid sand the surface direction is only partly trusted: it comes from a few
       // coarse particles, and taken at face value loose or falling sand looks lumpy.
-      const surfaceLike = float(1).sub(flying);
+      // (Moving sand trusts it less again: on a tumbling mass the smoothed surface, and the darker
+      // rim where it thins, came and went as soft dark blotches and streaks, read as stains.)
+      const surfaceLike = float(1).sub(flying).mul(select(carried, CARRIED_SURFACE, 1.0));
       const facing = mix(vec3(0, 0, 1), smoothNormal, solidity.mul(0.85).mul(surfaceLike));
       const normal = normalize(facing.add(vec3(grain.sub(0.5), grainB.sub(0.5), 0).mul(0.35)));
       // Soft light: sand is matt and lit from all round, so even faces turned away stay fairly bright.
@@ -567,7 +576,7 @@ export class SandRenderer {
       // Wet sand is much darker and browner: the one thing that tells it from dry at a glance.
       // (Deeper than it was, 0.38 0.34 0.27: testers took sand under water, and sand just out of it,
       // for dry.)
-      const colour = mix(dry, dry.mul(vec3(0.31, 0.27, 0.19)), smoothstep(0.1, 0.9, wet));
+      const colour = mix(dry, dry.mul(vec3(0.24, 0.2, 0.14)), smoothstep(0.1, 0.9, wet));
       // Faint patches of lighter and darker sand, carried along by the particles.
       const mottle = shade.mul(0.22).add(0.89);
 
