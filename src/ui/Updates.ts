@@ -9,6 +9,8 @@
 //
 // version.json is written by vite.config.ts at build time, from the same values stamped in here.
 
+import { locale, t } from './i18n';
+
 /** This build. */
 export const BUILD = { version: __APP_VERSION__, built: __APP_BUILT__, commit: __APP_COMMIT__ };
 
@@ -22,12 +24,12 @@ const RECHECK_AFTER_MS = 60_000;
 /** The build this page was reloaded for, if it was (read from the address before it is cleaned). */
 let arrivedFor: string | null = null;
 
-/** "v0.2.0 · updated 2 Dec 2026, 14:05", in the reader's own date format and time zone. */
+/** "v0.2.0 · updated 2 Dec 2026, 14:05", in the page's language and the reader's time zone. */
 export function versionLabel(): string {
   const built = new Date(BUILD.built);
-  const date = built.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
-  const time = built.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-  return `v${BUILD.version} · updated ${date}, ${time}`;
+  const date = built.toLocaleDateString(locale(), { day: 'numeric', month: 'short', year: 'numeric' });
+  const time = built.toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit' });
+  return t('version', { version: BUILD.version, date, time });
 }
 
 /**
@@ -73,7 +75,7 @@ async function check(): Promise<void> {
 
   const id = `${latest.version}-${latest.commit}`;
   if (remembered() === latest.built || arrivedFor === id) {
-    note(`Version ${latest.version} is out, but this browser keeps showing an older copy. Close the tab and open the tank again.`);
+    note(t('staleCopy', { version: latest.version }));
     return;
   }
   remember(latest.built);

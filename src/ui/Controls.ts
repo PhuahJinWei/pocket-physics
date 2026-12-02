@@ -2,16 +2,18 @@
 // keeps running while it is open, so new things can be watched dropping in. (The markup and
 // styles are in index.html.)
 
+import { LANGUAGES, language, setLanguage, t, type Language, type MessageKey } from './i18n';
+
 const byId = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 
 export interface CharacterChoice {
-  name: string;
+  name: MessageKey;
   inTank: boolean;
 }
 
 export interface SceneChoice<Id extends string> {
   id: Id;
-  name: string;
+  name: MessageKey;
 }
 
 export interface ControlsOptions<SceneId extends string = string> {
@@ -47,7 +49,8 @@ export class Controls<SceneId extends string = string> {
       const choice = document.createElement('button');
       choice.type = 'button';
       choice.className = 'chip pick';
-      choice.textContent = scene.name;
+      choice.dataset.t = scene.name;
+      choice.textContent = t(scene.name);
       choice.setAttribute('role', 'radio');
       choice.setAttribute('aria-checked', String(scene.id === options.scene));
       choice.addEventListener('click', () => {
@@ -63,7 +66,8 @@ export class Controls<SceneId extends string = string> {
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'chip';
-      chip.textContent = character.name;
+      chip.dataset.t = character.name;
+      chip.textContent = t(character.name);
       chip.setAttribute('aria-pressed', String(character.inTank));
       chip.addEventListener('click', () => {
         const inTank = chip.getAttribute('aria-pressed') !== 'true';
@@ -73,6 +77,22 @@ export class Controls<SceneId extends string = string> {
       chips.append(chip);
     });
     byId('characters-group').hidden = options.characters.length === 0;
+
+    // The language: the page changes at once, the tank carries on.
+    const languageChoices = byId('language-choices');
+    const markLanguage = (): void => {
+      for (const choice of languageChoices.querySelectorAll<HTMLElement>('[data-language]')) {
+        choice.setAttribute('aria-checked', String(choice.dataset.language === language()));
+      }
+    };
+    for (const choice of languageChoices.querySelectorAll<HTMLElement>('[data-language]')) {
+      choice.addEventListener('click', () => {
+        const picked = choice.dataset.language as Language;
+        if (LANGUAGES.includes(picked)) setLanguage(picked);
+        markLanguage();
+      });
+    }
+    markLanguage();
 
     this.rocks = options.rocks;
     this.showRocks();

@@ -1,3 +1,5 @@
+// (First, so the page is in its language before anything else shows.)
+import { t, type MessageKey } from './ui/i18n';
 import * as THREE from 'three/webgpu';
 import { uniform } from 'three/tsl';
 import { FLOATS_PER_PARTICLE, FluidSolver, MAX_FINGERS, STEP_SECONDS, WALL } from './sim/FluidSolver';
@@ -68,10 +70,10 @@ const MAX_LONG_SIDE_CELLS = 100;
  * `?scene=` in the address picks one; `?water=` and `?sand=` override its amounts (0 leaves one out).
  */
 const SCENES = {
-  mixed: { name: 'Water and sand', water: 0.36, sand: 0.2 },
-  sand: { name: 'Sand only', water: 0, sand: 0.5 },
-  water: { name: 'Water only', water: 0.54, sand: 0 },
-} as const;
+  mixed: { name: 'sceneMixed', water: 0.36, sand: 0.2 },
+  sand: { name: 'sceneSand', water: 0, sand: 0.5 },
+  water: { name: 'sceneWater', water: 0.54, sand: 0 },
+} as const satisfies Record<string, { name: MessageKey; water: number; sand: number }>;
 type SceneId = keyof typeof SCENES;
 const SCENE_IDS = Object.keys(SCENES) as SceneId[];
 /** Where the scene picked in this tab is kept (like THINGS_KEY). */
@@ -119,7 +121,7 @@ const CAMERA_FOV = 28; // degrees; smaller = flatter, larger = deeper-looking bo
  * the start (`?characters=all` puts all three in, `?characters=0` leaves them out altogether).
  */
 const CHARACTERS: CharacterId[] = ['chiikawa', 'hachiware', 'usagi'];
-const CHARACTER_NAMES: Record<CharacterId, string> = { chiikawa: 'Chiikawa', hachiware: 'Hachiware', usagi: 'Usagi' };
+const CHARACTER_NAMES: Record<CharacterId, MessageKey> = { chiikawa: 'chiikawa', hachiware: 'hachiware', usagi: 'usagi' };
 /**
  * The rocks there can be: size (about half the longest side, in cells), shape and kind of
  * stone. The first ROCKS_AT_START are in at the start (`?rocks=` sets another number). Their
@@ -194,7 +196,7 @@ function fatal(message: string): void {
 
 async function boot(): Promise<void> {
   if (!('gpu' in navigator)) {
-    fatal('This needs WebGPU. On iPhone that means iOS 26 or later (26.4+ recommended); on desktop use a current Chrome, Edge or Safari.');
+    fatal(t('needWebGPU'));
     return;
   }
 
@@ -239,7 +241,7 @@ async function boot(): Promise<void> {
 
   const backend = renderer.backend as unknown as { isWebGPUBackend?: boolean; device?: GPUDevice };
   if (!backend.isWebGPUBackend || !backend.device) {
-    fatal('WebGPU could not start on this device, so the simulation cannot run.');
+    fatal(t('noWebGPU'));
     return;
   }
   backend.device.addEventListener('uncapturederror', (event) => {
@@ -450,7 +452,7 @@ async function boot(): Promise<void> {
       screens.hideToast();
       // (The request has to be made right inside the tap, before anything is waited for.)
       void tilt.enableSensors().then((result) => {
-        if (result !== 'granted') screens.toast('Motion sensors are off, so use the dial to tilt the tank.');
+        if (result !== 'granted') screens.toast('sensorsOff');
       });
     };
     window.addEventListener('pointerup', ask);
@@ -665,7 +667,7 @@ async function boot(): Promise<void> {
       screens.hideLoading();
       reveal();
       controls.show();
-      if (asksForSensors && !sensorsAsked && !TEST_HANDLE) screens.toast(`Tap the screen to let the ${particleCount === 0 && sandCount > 0 ? 'sand' : 'water'} follow your phone.`, 0);
+      if (asksForSensors && !sensorsAsked && !TEST_HANDLE) screens.toast(particleCount === 0 && sandCount > 0 ? 'tapSand' : 'tapWater', 0);
     }
 
     tilt.frameTurn = frameTurn;

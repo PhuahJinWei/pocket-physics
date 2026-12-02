@@ -16,7 +16,9 @@
         --accent: #8fd6d2;
         --glass: rgba(10, 32, 36, 0.66);
         --glass-edge: rgba(170, 230, 228, 0.16);
-        --rounded: ui-rounded, 'SF Pro Rounded', 'Nunito', 'Varela Round', system-ui, -apple-system, 'Segoe UI', sans-serif;
+        /* (Japanese text: a rounded face where there is one, then the system's own Japanese faces.) */
+        --rounded: ui-rounded, 'SF Pro Rounded', 'Nunito', 'Varela Round', 'Hiragino Maru Gothic ProN', system-ui, -apple-system, 'Segoe UI', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', 'Yu Gothic UI', Meiryo, sans-serif;
+        --plain: system-ui, -apple-system, 'Segoe UI', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', 'Yu Gothic UI', Meiryo, sans-serif;
       }
 
       html, body {
@@ -25,7 +27,7 @@
         overflow: hidden;
         background: #0b1e22; /* the colour of the tub, so loading does not flash a different colour */
         color: var(--ink);
-        font: 15px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+        font: 15px/1.4 var(--plain);
         touch-action: none;
         overscroll-behavior: none;
         -webkit-user-select: none;
@@ -38,6 +40,9 @@
       body.touch .for-mouse, body.mouse .for-touch { display: none; }
 
       button { font: inherit; color: inherit; }
+      /* Japanese has no spaces to wrap at: wrap between phrases where the browser can tell them
+         apart (Chrome and Edge), and never start a line with a small kana or a stop. */
+      html:lang(ja) { word-break: auto-phrase; line-break: strict; }
       button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
       /* Centred, and counter-rotated by main.ts if iOS rotates the page. */
@@ -212,7 +217,7 @@
       .group h3 {
         margin: 0 0 9px;
         color: var(--ink-soft);
-        font: 600 11.5px/1 system-ui, -apple-system, 'Segoe UI', sans-serif;
+        font: 600 11.5px/1 var(--plain);
         letter-spacing: 0.08em;
         text-transform: uppercase;
       }
@@ -328,67 +333,76 @@
     <canvas id="view"></canvas>
 
     <div class="loading" id="loading" role="status">
-      <h1>Pocket Tank</h1>
-      <p>Filling the tank<span class="dots" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span></p>
+      <h1 data-t="title">Pocket Tank</h1>
+      <p><span data-t="loading">Filling the tank</span><span class="dots" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span></p>
       <p class="version"></p>
     </div>
 
     <nav class="corner" id="corner" hidden>
-      <button class="round" id="menu-button" type="button" aria-expanded="false" aria-controls="panel" aria-label="What's in the tank" title="What's in the tank">
+      <button class="round" id="menu-button" type="button" aria-expanded="false" aria-controls="panel" aria-label="What's in the tank" title="What's in the tank" data-t-label="menu">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9" /><path d="M17 7h3" /><circle cx="15" cy="7" r="2" /><path d="M4 17h3" /><path d="M11 17h9" /><circle cx="9" cy="17" r="2" /></svg>
       </button>
     </nav>
 
-    <section class="panel" id="panel" hidden aria-label="What's in the tank">
+    <section class="panel" id="panel" hidden aria-label="What's in the tank" data-t-label="menu">
       <header>
-        <h2>In the tank</h2>
-        <button class="close" id="panel-close" type="button" aria-label="Close">×</button>
+        <h2 data-t="inTank">In the tank</h2>
+        <button class="close" id="panel-close" type="button" aria-label="Close" data-t-label="close">×</button>
       </header>
 
       <div class="group">
-        <h3 id="scene-title">Scene</h3>
+        <h3 id="scene-title" data-t="scene">Scene</h3>
         <div class="chips" id="scene-choices" role="radiogroup" aria-labelledby="scene-title"></div>
-        <p class="note">Changing the scene fills the tank again.</p>
+        <p class="note" data-t="sceneNote">Changing the scene fills the tank again.</p>
       </div>
 
       <div class="group" id="characters-group">
-        <h3>Characters</h3>
+        <h3 data-t="characters">Characters</h3>
         <div class="chips" id="character-chips"></div>
       </div>
 
       <div class="group row">
-        <h3>Rocks</h3>
+        <h3 data-t="rocks">Rocks</h3>
         <div class="stepper">
-          <button class="round" id="rocks-fewer" type="button" aria-label="One rock fewer">−</button>
+          <button class="round" id="rocks-fewer" type="button" aria-label="One rock fewer" data-t-label="rocksFewer">−</button>
           <output id="rocks-count" aria-live="polite">0</output>
-          <button class="round" id="rocks-more" type="button" aria-label="One more rock">+</button>
+          <button class="round" id="rocks-more" type="button" aria-label="One more rock" data-t-label="rocksMore">+</button>
         </div>
       </div>
 
       <div class="group">
-        <h3>How to play</h3>
+        <h3 data-t="howTo">How to play</h3>
         <ul class="howto">
           <li>
             <svg class="for-touch" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3.5" width="9" height="16" rx="2.4" transform="rotate(-16 12.5 11.5)" /><path d="M3.5 9.5a8.5 8.5 0 0 1 2.6-4.3" /><path d="M21 14.5a8.5 8.5 0 0 1-2.8 4.4" /></svg>
             <svg class="for-mouse" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><circle cx="14.6" cy="14.6" r="2.6" /></svg>
-            <span class="for-touch">Tilt your phone to pour</span>
-            <span class="for-mouse">Drag the dial, or use the arrow keys, to tilt</span>
+            <span class="for-touch" data-t="tiltTouch">Tilt your phone to pour</span>
+            <span class="for-mouse" data-t="tiltMouse">Drag the dial, or use the arrow keys, to tilt</span>
           </li>
           <li>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="1.8" /><circle cx="12" cy="12" r="5.2" /><path d="M12 3a9 9 0 0 1 9 9" /><path d="M12 21a9 9 0 0 1-9-9" /></svg>
-            <span class="for-touch">Touch the glass to poke what's inside</span>
-            <span class="for-mouse">Click the glass to poke what's inside</span>
+            <span class="for-touch" data-t="pokeTouch">Touch the glass to poke what's inside</span>
+            <span class="for-mouse" data-t="pokeMouse">Click the glass to poke what's inside</span>
           </li>
           <li>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6.5" cy="16.5" r="3" /><path d="M9.4 14C12 9.6 15.4 7 20 6.6" /><path d="M16.6 4.6 20 6.6l-2 3.2" /></svg>
-            <span class="for-touch">Hold a character or a rock to carry it, and flick to throw</span>
-            <span class="for-mouse">Drag a character or a rock to carry it, and let go mid-swing to throw</span>
+            <span class="for-touch" data-t="carryTouch">Hold a character or a rock to carry it, and flick to throw</span>
+            <span class="for-mouse" data-t="carryMouse">Drag a character or a rock to carry it, and let go mid-swing to throw</span>
           </li>
         </ul>
-        <p class="keys for-mouse">Arrows / WASD tilt · Q E turn · R straighten up</p>
+        <p class="keys for-mouse" data-t="keys">Arrows / WASD tilt · Q E turn · R straighten up</p>
       </div>
 
-      <button class="wide" id="restart-button" type="button">Start over</button>
+      <div class="group">
+        <h3 id="language-title" data-t="language">Language</h3>
+        <!-- (Each language named in itself, so whoever reads it can find their own.) -->
+        <div class="chips" id="language-choices" role="radiogroup" aria-labelledby="language-title">
+          <button class="chip pick" type="button" role="radio" data-language="en" lang="en">English</button>
+          <button class="chip pick" type="button" role="radio" data-language="ja" lang="ja">日本語</button>
+        </div>
+      </div>
+
+      <button class="wide" id="restart-button" type="button" data-t="startOver">Start over</button>
       <p class="version"></p>
     </section>
 
@@ -396,7 +410,7 @@
 
     <div class="layer" id="fatal" hidden>
       <section class="card" role="alertdialog" aria-labelledby="fatal-title">
-        <h1 id="fatal-title">Pocket Tank</h1>
+        <h1 id="fatal-title" data-t="title">Pocket Tank</h1>
         <p id="fatal-text"></p>
       </section>
     </div>
