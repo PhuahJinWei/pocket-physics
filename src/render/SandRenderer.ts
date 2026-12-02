@@ -52,11 +52,18 @@ const BLOB_RADIUS = 1.6;
 /** Sand moving this fast (cells per second) is in flight: not at all below the first, fully from the second. */
 const FLYING_SPEED = [20, 50];
 /** How much less sand in flight counts towards "how much sand is here". */
-// (0.45 was part of what turned a falling bed to dust: see SPARSE_FLYING.)
-const FLYING_THIN = 0.3;
+// (0.45, and then 0.3, were part of what turned thrown sand to dust: see SPARSE_FLYING.)
+const FLYING_THIN = 0.2;
 /** How much wet sand counts as in flight, as a share (see vFlying). */
 const WET_FLYING = 0.5;
-/** How much less sand suspended in water counts in the "amount" buffer (see the solver's `loose`). */
+/**
+ * How much less sand suspended in water counts in the "amount" buffer (see the solver's
+ * `loose`), while it drifts or settles. Sand flung about in the water as fast as sand in flight
+ * (FLYING_SPEED) counts as sand in flight instead: counted down this far, a water and sand
+ * tank shaken hard (a third of its sand suspended, all of it moving fast) drew its sand as a
+ * thin speckle of grains, as if most of it had vanished. (Only fast sand: sand drifting down
+ * after the shaking, what the pile is made of again, keeps the look it had.)
+ */
 const SUSPENDED_THIN = 0.7;
 /**
  * Only suspended sand slower than this (cells per second; fully below the first value, not at
@@ -80,7 +87,10 @@ const SPARSE = [0.3, 2.2];
  * grains are tiny, and a falling mass a few grains deep hides what is behind it. So the body
  * of a falling mass is solid, and only its thin edges and stray streams break into grains.
  */
-const SPARSE_FLYING = [5, 22];
+// (At [5, 22] a mass of sand thrown about still went to dust; at [4, 18] or below, sand shaken
+// up in the water turned into one brown sheet. Dropping grains in clumps a particle wide, to
+// make the same grains read as more sand, gave stencil-like holes and lumps.)
+const SPARSE_FLYING = [4.5, 20];
 /** Only gaps this thoroughly ringed by sand are smoothed shut, so a finger hole stays open. */
 const HOLE_FILL_ABOVE = 0.85;
 /**
@@ -226,7 +236,8 @@ export class SandRenderer {
     // of water and sand turned over drops both at once: the sand's speed alone drew the bed,
     // still a dense lump in the water, as a thin haze of grains.)
     const vFlying: N = varying(smoothstep(FLYING_SPEED[0], FLYING_SPEED[1], length(particle.get('velocity'))).mul(mix(1.0, WET_FLYING, smoothstep(0.5, 0.9, particle.get('wet')))));
-    const vLoose: N = varying(particle.get('loose'));
+    // (Suspended sand moving as fast as sand in flight: see SUSPENDED_THIN.)
+    const vLoose: N = varying(particle.get('loose').mul(float(1).sub(smoothstep(FLYING_SPEED[0], FLYING_SPEED[1], length(particle.get('velocity'))))));
     const vLingering: N = varying(particle.get('loose').mul(float(1).sub(smoothstep(HAZE_BELOW_SPEED[0], HAZE_BELOW_SPEED[1], length(particle.get('velocity'))))));
     const vCarried: N = varying(smoothstep(CARRIED_FROM[0], CARRIED_FROM[1], length(particle.get('velocity'))));
 
