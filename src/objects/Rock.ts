@@ -192,7 +192,7 @@ export function makeRock(seed: number, size: number, form: RockForm, stone: Rock
   let wet = 0;
   return {
     object,
-    shape: { points, gravityScales: new Float32Array(count).fill(look.density), turnsToFace: false },
+    shape: { points, gravityScales: new Float32Array(count).fill(look.density), turnsToFace: false, liesDown: true },
     update(inWater, seconds) {
       if (seconds <= 0) return;
       wet = inWater > IN_WATER

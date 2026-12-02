@@ -19,6 +19,8 @@ export interface BodyShape {
   gravityScales: Float32Array;
   /** False for a thing with no face: it is not turned towards the glass while it floats. (Figures are.) */
   turnsToFace?: boolean;
+  /** True for a hard thing that tips over onto its broadest side when it lands on its end or edge (a stone). See TOPPLE. */
+  liesDown?: boolean;
 }
 
 export interface BodyPlacement {
@@ -56,6 +58,19 @@ interface BodyState extends Body {
   weightScale: number;
   /** Whether it turns its face to the glass when afloat. */
   turnsToFace: boolean;
+  /** Whether it tips over onto its broadest side (see TOPPLE). */
+  liesDown: boolean;
+  /**
+   * Its shape as a solid ellipsoid, in its own frame: five times the spread (covariance) of its
+   * points, so that the ellipsoid's surface point furthest along a direction u is
+   * shapeSpread u / sqrt(u . shapeSpread u). See TOPPLE.
+   */
+  shapeSpread: THREE.Matrix3;
+  /** How far its ellipsoid reaches from the centre at least (lying on its broadest side) and at most (stood on its longest end). */
+  reachLeast: number;
+  reachMost: number;
+  /** True while it stands up on an end or edge on open ground (see TOPPLE_UPRIGHT): not put to rest, and tipped. */
+  balanced: boolean;
   /** Share of the body's points that lie in sand (0 to 1), as last measured. */
   inSand: number;
   /** True while water is carrying the body's weight. */
@@ -176,6 +191,41 @@ const ROLL_DRAG = 3.5;
  * per second squared at a right angle). Otherwise they mostly float showing their blank backs.
  */
 const FACE_FORWARD = 2.2;
+/**
+ * Toppling. A stone that lands on its end or its edge tips over onto its broadest side. In the
+ * solver a stone is a soft blob of points, pushed up by the floor through the grid wherever its
+ * points are low, and that gives it next to no turn: stones stood on end like eggs and flat
+ * stones stood on edge like coins, and water nudging them could even stand a lying one back up.
+ * So the turn the ground's push gives about the stone's lowest point is added here: the push
+ * of the weight on the ground, at the point of the stone (taken as a smooth ellipsoid of its
+ * shape) furthest into the ground. Lying on its broadest side that point is right under the
+ * centre and there is no turn; stood on end, the slightest lean grows into a fall. This much
+ * of that turn (1 = all of it). A body sunk in sand is held by it instead: the turn fades out
+ * from the first share of it buried to the second.
+ */
+const TOPPLE = 1;
+const TOPPLE_IN_SAND = [0.3, 0.7];
+/**
+ * ...but only while it is clearly up on an end or an edge: from nothing at the first value to
+ * all of it at the second, measured from lying on its broadest side (0) to standing on its
+ * longest end (1). Near lying flat the turn is a spring pulling it level, and with the pose
+ * read back from the solver a frame late that spring overshot: lying stones rocked to and fro
+ * and never came to rest. There the solver and the rest rule settle it as before.
+ */
+const TOPPLE_FROM = [0.08, 0.3];
+/**
+ * Up on an end. The turn alone did not always do it: a stone stood (nearly) balanced has no
+ * turn to grow from, and one standing on a flat face of its points (they are laid out on an
+ * even grid, and a broken stone has flat fracture faces) is held up by the solver against it;
+ * the rest rule then froze it like that within a moment. So a stone further up on an end than
+ * this, on open ground (one flat surface under it, not propped against a second wall or
+ * another body, and not sunk in sand), is not put to rest, and is tipped (radians per second,
+ * each second) the way it leans, or a way of its own, until it falls.
+ */
+const TOPPLE_UPRIGHT = 0.6;
+const TOPPLE_TIP = 6;
+/** Another body closer than this (cells, between their surfaces as balls) props a stone up. */
+const TOPPLE_PROPPED = 0.6;
 /** Passes over the contact points when working out friction. */
 const FRICTION_PASSES = 4;
 
@@ -245,6 +295,9 @@ export class RigidBodies {
   private readonly axis = new THREE.Vector3();
   private readonly momentum = new THREE.Vector3();
   private readonly point = new THREE.Vector3();
+  private readonly toppleNormal = new THREE.Vector3();
+  private readonly toppleLow = new THREE.Vector3();
+  private readonly toppleSpread = new THREE.Vector3();
 
   constructor(shapes: readonly BodyShape[], placements: readonly BodyPlacement[], grid: THREE.Vector3) {
     this.lower.setScalar(WALL + WALL_MARGIN);
@@ -267,6 +320,24 @@ export class RigidBodies {
         e[6] -= z * x; e[7] -= z * y; e[8] += rr - z * z;
       }
       const inertiaInverse = new THREE.Matrix3().set(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]).invert();
+      // Its spread: (1/count) sum of r r^T, times 5 (a solid ellipsoid of half-sides a spreads a^2 / 5).
+      const c = [0, 0, 0, 0, 0, 0];
+      for (let i = 0; i < count; i++) {
+        const x = shape.points[i * 3], y = shape.points[i * 3 + 1], z = shape.points[i * 3 + 2];
+        c[0] += x * x; c[1] += x * y; c[2] += x * z; c[3] += y * y; c[4] += y * z; c[5] += z * z;
+      }
+      const k = 5 / Math.max(1, count);
+      const shapeSpread = new THREE.Matrix3().set(c[0], c[1], c[2], c[1], c[3], c[4], c[2], c[4], c[5]).multiplyScalar(k);
+      // Its least and most reach, over directions spread evenly round a sphere.
+      let reachLeast = Infinity, reachMost = 0;
+      const u = new THREE.Vector3(), su = new THREE.Vector3();
+      for (let i = 0; i < 2000; i++) {
+        const y = 1 - (2 * i + 1) / 2000, ring = Math.sqrt(1 - y * y), turn = i * 2.39996323;
+        u.set(Math.cos(turn) * ring, y, Math.sin(turn) * ring);
+        const reach = Math.sqrt(u.dot(su.copy(u).applyMatrix3(shapeSpread)));
+        reachLeast = Math.min(reachLeast, reach);
+        reachMost = Math.max(reachMost, reach);
+      }
 
       const state: BodyState = {
         first,
@@ -280,6 +351,11 @@ export class RigidBodies {
         velocity: new THREE.Vector3(),
         angularVelocity: new THREE.Vector3(),
         turnsToFace: shape.turnsToFace ?? true,
+        liesDown: shape.liesDown ?? false,
+        shapeSpread,
+        reachLeast,
+        reachMost,
+        balanced: false,
         active: placements[index].active ?? true,
         gravityScales: shape.gravityScales,
         placed: false,
@@ -641,6 +717,8 @@ export class RigidBodies {
       state.angularVelocity.y += face.x * FACE_FORWARD * seconds * Math.min(1, submerged * 3);
     }
     if (found === 0 || grounded <= 0 || loadShares <= 0) return;
+    state.balanced = false;
+    if (state.liesDown && onGround) this.topple(state, R, contacts, found, weightSum * pull * grounded, down, seconds);
 
     // Impulse (in point masses times cells per second) the whole body's weight can give in this time.
     const weight = weightSum * pull * grounded * seconds;
@@ -676,6 +754,57 @@ export class RigidBodies {
       v.addScaledVector(dv, 1 / count);
       w.add(dL.applyMatrix3(Rt).applyMatrix3(state.inertiaInverse).applyMatrix3(R));
     }
+  }
+
+  /** Tips a stone standing on its end or edge over onto its broadest side: see TOPPLE. */
+  private topple(state: BodyState, R: THREE.Matrix3, contacts: Float32Array, found: number, weight: number, down: THREE.Vector3, seconds: number): void {
+    const hold = 1 - THREE.MathUtils.smoothstep(state.inSand, TOPPLE_IN_SAND[0], TOPPLE_IN_SAND[1]);
+    if (hold <= 0) return;
+    // Which way the ground pushes: the contacts' surfaces, each by the weight it carries.
+    const n = this.toppleNormal.set(0, 0, 0);
+    let shares = 0;
+    for (let k = 0; k < found; k++) {
+      const c = k * 8;
+      n.x += contacts[c + 3] * contacts[c + 6];
+      n.y += contacts[c + 4] * contacts[c + 6];
+      n.z += contacts[c + 5] * contacts[c + 6];
+      shares += contacts[c + 6];
+    }
+    if (n.lengthSq() < 1e-8) return;
+    // (The contacts' surfaces all face one way: it stands on one flat surface, not in a corner.)
+    const flat = n.length() > 0.97 * shares;
+    n.normalize();
+    const pressing = -down.dot(n); // share of the weight pressing into the ground
+    if (pressing <= 0) return;
+    // The stone's point furthest into the ground (direction -n), worked out in its own frame.
+    const Rt = SCRATCH_M3.copy(R).transpose();
+    const u = this.toppleLow.copy(n).negate().applyMatrix3(Rt);
+    const reach = Math.sqrt(Math.max(1e-6, u.dot(this.toppleSpread.copy(u).applyMatrix3(state.shapeSpread))));
+    const standing = (reach - state.reachLeast) / Math.max(1e-6, state.reachMost - state.reachLeast);
+    const share = THREE.MathUtils.smoothstep(standing, TOPPLE_FROM[0], TOPPLE_FROM[1]) * hold;
+    if (share <= 0) return;
+    const low = this.toppleSpread.applyMatrix3(R).divideScalar(reach); // (the spread times u, back in the box's frame)
+    // Turn = low x (the ground's push there), into spin through the stone's inertia.
+    const turn = low.cross(n);
+    // (Up on an end on open ground: tip it, the way it leans or else a way of its own. See TOPPLE_UPRIGHT.)
+    if (standing > TOPPLE_UPRIGHT && flat && hold > 0.5 && !this.propped(state)) {
+      state.balanced = true;
+      const tip = turn.lengthSq() > 0.0025 ? this.toppleLow.copy(turn) : this.toppleLow.set(0.6, 0, 0.8).applyMatrix3(R);
+      tip.addScaledVector(n, -tip.dot(n));
+      if (tip.lengthSq() < 1e-6) tip.set(1, 0, 0).addScaledVector(n, -n.x);
+      state.angularVelocity.addScaledVector(tip.normalize(), TOPPLE_TIP * seconds);
+    }
+    turn.multiplyScalar(weight * pressing * seconds * TOPPLE * share);
+    state.angularVelocity.add(turn.applyMatrix3(Rt).applyMatrix3(state.inertiaInverse).applyMatrix3(R));
+  }
+
+  /** Whether another body is close enough to prop this one up (see TOPPLE_PROPPED). */
+  private propped(state: BodyState): boolean {
+    for (const other of this.states) {
+      if (other === state || !other.active) continue;
+      if (other.position.distanceTo(state.position) < other.radius + state.radius + TOPPLE_PROPPED) return true;
+    }
+    return false;
   }
 
   /**
@@ -799,7 +928,7 @@ export class RigidBodies {
       // (It went to rest touching something. If it no longer is, what it rested on has gone.)
       const moved = state.touched || state.afloat || pull < 1 || state.sinceContact > CONTACT_LINGERS
         || speed > WAKE_SPEED || turning > WAKE_SPIN
-        || THREE.MathUtils.radToDeg(down.angleTo(state.restDown)) > WAKE_TURN;
+        || THREE.MathUtils.radToDeg(down.angleTo(state.restDown)) > WAKE_TURN || state.balanced;
       if (moved) {
         state.atRest = false;
         state.stillFor = 0;
@@ -812,7 +941,7 @@ export class RigidBodies {
       return;
     }
 
-    const still = !state.afloat && state.sinceContact < CONTACT_LINGERS && !state.touched && pull >= 1
+    const still = !state.afloat && state.sinceContact < CONTACT_LINGERS && !state.touched && pull >= 1 && !state.balanced
       && speed < REST_SPEED && turning < REST_SPIN
       // (The fall a floor hands back is a few cells a second. Faster, it is really falling: a
       // stone buried in sand that fell away when the box was turned over counted as touching,
