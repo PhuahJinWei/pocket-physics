@@ -94,9 +94,10 @@ const RELIEF_STEP_MOST = 3;
 /** `?dents=0` turns the sharp dent layer off, to compare. */
 const DENTS_ON = new URLSearchParams(location.search).get('dents') !== '0';
 /** How steep the walls of a dent are lit as (per dent-map pixel of slope). */
-const DENT_STEEPNESS = 13;
+// (At 13 and 0.2 a finger dragged through the sand left only a faint, blurry smudge.)
+const DENT_STEEPNESS = 20;
 /** How much darker the floor of a dent is. */
-const DENT_SHADE = 0.2;
+const DENT_SHADE = 0.32;
 /** How dark the sand gets at the very edge of a body of it. */
 const EDGE_SHADE = 0.78;
 /** How much steeper than measured the sand's slopes are lit as. */
@@ -578,7 +579,9 @@ export class SandRenderer {
       // for dry.)
       const colour = mix(dry, dry.mul(vec3(0.24, 0.2, 0.14)), smoothstep(0.1, 0.9, wet));
       // Faint patches of lighter and darker sand, carried along by the particles.
-      const mottle = shade.mul(0.22).add(0.89);
+      // (Half as strong on wet sand: on its deep brown the patches read as dark marbling, like a stain.)
+      const mottleRange = mix(0.22, 0.11, smoothstep(0.3, 0.9, wet));
+      const mottle = shade.sub(0.5).mul(mottleRange).add(1);
 
       // Hollows sit in their own shadow; rises catch a little more light.
       // (Never darker than half: at the rim of a body of sand the hollow reading runs away, and unchecked it painted black bands there.)

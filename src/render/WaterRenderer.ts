@@ -208,6 +208,8 @@ const SAND_UNDER_WATER_CLEAR = 0.28;
 const SAND_UNDER_WATER_DEEPEST = 1.3;
 /** A solid thing this far (cells) in front of the back wall is seen through clear water like sand: not at all nearer the wall than the first value, fully from the second. */
 const SOLID_BEFORE_BACK = [1.0, 2.5];
+/** How far towards the sand's clear water such a thing goes (0 tinted like the water's full depth, 1 like the sand). */
+const SOLID_CLEAR_SHARE = 0.55;
 
 /** Cloudy water (see sandHaze): the sand amount over which haze comes in, and over which it gives way to sand drawn as a bed; its colour and the most it covers. */
 // (From 0.15, a single clump made a soft beige disc of haze in the water.)
@@ -848,7 +850,9 @@ export class WaterRenderer {
         // turned to stone the moment a finger pushed the water off it.
         const solidInWater = smoothstep(SOLID_BEFORE_BACK[0], SOLID_BEFORE_BACK[1],
           this.backDistance.sub(select(landsBehind, bentDistance, sceneDistance)));
-        const seenClear = max(overSand, solidInWater);
+        // (Only part of the way: given the sand's nearly clear water outright, stones and the
+        // figure under water showed no tint at all and looked pasted on top of it.)
+        const seenClear = max(overSand, solidInWater.mul(SOLID_CLEAR_SHARE));
 
         // Water absorbs red fastest, then green: thin water is clear, deep water is blue.
         const tinting = THIN_ON ? thickness.mul(smoothstep(look.tintFrom[0], look.tintFrom[1], thickness)) : thickness;

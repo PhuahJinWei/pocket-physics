@@ -130,9 +130,9 @@ const DROP_MOVING = [2, 6];
 /** Sand is pulled down harder than water, so it sinks through it and water rests on top. */
 const SAND_GRAVITY_SCALE = 1.8;
 /** The fastest sand suspended in water sinks (cells per second, besides the slip), and how quickly (per second) faster sinking is brought back to it. */
-// (6 left sand stirred up through the water for seconds after a flip or a shake, the bed swollen
-// to twice its height and the water hidden in it.)
-const SAND_SINKS_AT_MOST = 14;
+// (Sand settling onto still sand is not held to it, which is what once made 6 leave a landed bed
+// swollen for seconds; 14 let a whole bed cross the water in half a second.)
+const SAND_SINKS_AT_MOST = 7;
 /**
  * How much grains differ from one another in a moving mass (as a share, either way): in
  * friction, and in how fast they sink in water. With every grain alike, an upturned bed fell
@@ -155,6 +155,8 @@ const HANG_CHUNK = 3;
 const SAND_SINK_GRIP = 30;
 /** Sand underneath moving slower than the first speed (cells per second) is taken as still for friction; from the second, friction acts against its motion (see the kernel). */
 const SUPPORT_MOVING = [3, 10];
+/** How fast sand falling freely through water slips down through it (cells per second, besides SAND_SINKS_AT_MOST): see sandSinkSpeed. */
+const SAND_SINK_FREE = 5;
 /** Sand in water counts as suspended only with less sand than this around it: fully below the first share of resting density, not at all above the second. */
 const SUSPENDED_BELOW = [0.45, 0.8];
 /** Sand's rebound damping (per second; see the kernel), and the squeeze (density over its resting density) over which it comes in. */
@@ -784,9 +786,19 @@ export class FluidSolver {
 
         // A body's low gravity is what makes it float, so it only applies in water. In air it
         // falls and slides as fast as anything else (it used to drift down as if on the moon).
+        // Sand with water round it falls with the water: its extra weight (what makes it sink and
+        // press down under water) is only felt once it rests on still sand or the floor (see the
+        // friction below), and it sinks through still water by its own slip. Pulled 1.8 times as
+        // hard as the water all the time, sand turned over with the water overtook it in mid
+        // fall and dived through it, the whole bed in under a second.
+        // (Wet sand, not sand with water right round it: inside a lump of wet sand there is hardly
+        // any water, and taken by that the lump dropped through the water as if it were dry.)
+        const sandInWater: N = granular ? smoothstep(0.3, 0.8, particle.get('wet')).toConst('sandInWater') : float(0);
         const heaviness: N = solid
           ? mix(1.0, particle.get('gravityScale'), clamp(waterNear.div(this.restDensity.mul(BODY_AFLOAT)), 0, 1))
-          : particle.get('gravityScale');
+          : granular
+            ? mix(particle.get('gravityScale'), 1.0, sandInWater)
+            : particle.get('gravityScale');
         velocity.addAssign(this.gravity.mul(this.dt).mul(heaviness));
         if (!solid && !granular && options.thickLiquid) {
           // Cohesion (thick liquid only): the surface and anything loose is drawn to the liquid beside it.
@@ -948,6 +960,9 @@ export class FluidSolver {
           // And only its fall: taken whole, it also let sand landing in a heap spring back off it,
           // and the whole bed bounced like rubber.)
           const supportFall = max(dot(supportVel.div(max(sandBelow, 0.0001)).add(this.gravity.mul(this.dt).mul(particle.get('gravityScale'))), up.negate()), 0);
+          // (The extra weight held back above, given back to sand under water that rests on still sand.)
+          const restsOnStill = max(smoothstep(0.2, 0.5, sandUnder), onFloor).mul(float(1).sub(smoothstep(SUPPORT_MOVING[0], SUPPORT_MOVING[1], supportFall)));
+          velocity.addAssign(this.gravity.mul(this.dt).mul(particle.get('gravityScale').sub(1)).mul(sandInWater).mul(restsOnStill));
           const carriedBy = smoothstep(0.2, 0.5, sandUnder).mul(float(1).sub(onFloor)).mul(smoothstep(SUPPORT_MOVING[0], SUPPORT_MOVING[1], supportFall));
           const support = up.negate().mul(supportFall.mul(carriedBy)).toConst('support');
           const relative = velocity.sub(support).toConst('relative');
@@ -964,6 +979,7 @@ export class FluidSolver {
           const squeezed = smoothstep(SAND_REBOUND_FROM[0], SAND_REBOUND_FROM[1], waterNear.add(sandNear).div(this.restDensity.mul(packing)));
           const along = dot(velocity, up);
           velocity.subAssign(up.mul(along.mul(squeezed).mul(float(1).sub(exp(float(-SAND_REBOUND_DAMPING).mul(this.dt))))));
+
 
 
           // Once pressed sand is flowing it shakes loose again, like any disturbed sand. So does
@@ -1008,7 +1024,13 @@ export class FluidSolver {
 
           // (Larger grains sink faster: see ownSize.)
           const sinksAtMost = mix(SAND_SINKS_AT_MOST * (1 - GRAINS_DIFFER), SAND_SINKS_AT_MOST * (1 + GRAINS_DIFFER), ownSize);
-          slip.assign(up.negate().mul(this.sandSinkSpeed).mul(mix(1 - GRAINS_DIFFER, 1 + GRAINS_DIFFER, ownSize)).mul(wet).mul(float(1).sub(resting)).mul(weighted));
+          // Fast only where the grain is settling onto still sand (a freshly landed layer packing
+          // down, the water squeezed out of it); sand falling freely through water sinks at its
+          // own slow pace. (Fast everywhere, a whole bed dropped through the water in under a
+          // second, as if through air.)
+          const settlingOnto = max(smoothstep(0.2, 0.5, sandUnder), onFloor).mul(float(1).sub(smoothstep(SUPPORT_MOVING[0], SUPPORT_MOVING[1], supportFall)));
+          const sinkSpeed = mix(float(SAND_SINK_FREE), this.sandSinkSpeed, settlingOnto);
+          slip.assign(up.negate().mul(sinkSpeed).mul(mix(1 - GRAINS_DIFFER, 1 + GRAINS_DIFFER, ownSize)).mul(wet).mul(float(1).sub(resting)).mul(weighted));
 
           // ...and no faster than sand sinks in water. Sand and water share one velocity here,
           // so a bed of sand in an upturned box dropped through the water as one slab, as fast
@@ -1021,7 +1043,9 @@ export class FluidSolver {
           const inWater = clamp(waterNear.div(this.restDensity.mul(0.5)), 0, 1).mul(weighted).toConst('inWater');
           const sinking = dot(velocity, up.negate());
           const excess = max(sinking.sub(sinksAtMost), 0);
-          velocity.subAssign(up.negate().mul(excess.mul(inWater).mul(float(1).sub(exp(float(-SAND_SINK_GRIP).mul(this.dt))))));
+          // (Not for sand settling onto still sand: held to the sinking speed, a freshly landed
+          // layer took seconds to pack down and lay swollen meanwhile.)
+          velocity.subAssign(up.negate().mul(excess.mul(inWater).mul(float(1).sub(settlingOnto)).mul(float(1).sub(exp(float(-SAND_SINK_GRIP).mul(this.dt))))));
           // (Only thinly spread sand is suspended. A dense lump falling through the water, a bed
           // the box was just turned off, is still a lump: counted in, it was drawn as a thin haze.)
           const sparse = float(1).sub(smoothstep(this.restDensity.mul(SUSPENDED_BELOW[0]), this.restDensity.mul(SUSPENDED_BELOW[1]), sandNear));
