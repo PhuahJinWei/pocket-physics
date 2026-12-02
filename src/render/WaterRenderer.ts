@@ -239,80 +239,10 @@ const BEAD_SPOT = 0.1;
 /** How much of the surface's bumpiness the sun glints see (1 = all of it). */
 const GLINT_ROUGHNESS = 0.4;
 
-/** What the liquid looks like. Water if left out; honey is the other (see LIQUID_LOOKS). */
-export interface LiquidLook {
-  /** How fast each of red, green and blue is lost with depth. */
-  absorb: [number, number, number];
-  /** The colour a deep body of the liquid has of its own. */
-  body: [number, number, number];
-  /** Liquid thinner than the first value has no tint; all of its tint comes in by the second. */
-  tintFrom: [number, number];
-  /** How strongly the fine ripples (tap rings) tilt the surface. */
-  rippleTilt: number;
-  /** The sky it mirrors, at the horizon and overhead. */
-  sky: [[number, number, number], [number, number, number]];
-  /** How much of thin water's pale beaded rim it has, 0 to 1. */
-  beads: number;
-  /** Bumps on the surface smaller than the first value are smoothed away entirely, kept in full above the second (see BEND_FROM). */
-  bendFrom: [number, number];
-  /** How much of the surface's bumpiness the sun glints see (see GLINT_ROUGHNESS). */
-  glintRoughness: number;
-  /** The same on the rounded edges of thin or broken liquid, and how bright the glints there are (1 = as for water). */
-  edgeRoughness: number;
-  edgeGlint: number;
-  /** Thin liquid on the glass and walls is drawn as separate beads (water), not as a film (honey). */
-  beadsOnGlass: boolean;
-  /** Its surface mirrors the inside of the box (see `interior`), not `sky`. */
-  reflectsBox: boolean;
-  /** 1 to give thin liquid its own look (water: a clear film with a lens edge); 0 to draw it like the rest of the body. */
-  thinLook: number;
-}
-
-export const LIQUID_LOOKS = {
-  water: {
-    absorb: ABSORB as [number, number, number],
-    body: [0.01, 0.16, 0.34],
-    tintFrom: TINT_FROM as [number, number],
-    rippleTilt: RIPPLE_TILT,
-    sky: [[0.80, 0.88, 0.96], [0.30, 0.55, 1.0]],
-    beads: 1,
-    bendFrom: BEND_FROM as [number, number],
-    glintRoughness: GLINT_ROUGHNESS,
-    edgeRoughness: 1,
-    edgeGlint: 1,
-    beadsOnGlass: true,
-    reflectsBox: true,
-    thinLook: 1,
-  },
-  // Honey lets red through, a little green and no blue: gold where it is thin, deep amber where
-  // it is thick. Even a film of it is coloured, a tap leaves hardly a ripple, and what it
-  // mirrors is warm, not sky blue.
-  honey: {
-    absorb: [0.012, 0.07, 0.3],
-    body: [0.5, 0.2, 0.01],
-    tintFrom: [0, 0.4],
-    rippleTilt: 0.5,
-    // (A pale sky in its surface, and the pale rim water has, made its top a band of froth.)
-    sky: [[0.36, 0.19, 0.05], [0.3, 0.15, 0.04]],
-    beads: 0,
-    // Honey lies far smoother than water, and its particles' bumps, kept as they are for water,
-    // read on it as a band of froth along the top. Only real waves and folds bend its surface.
-    bendFrom: [0.45, 0.8],
-    glintRoughness: 0.12,
-    // (On the edges of falling lumps, sharp glints came out as white scratches.)
-    edgeRoughness: 0.35,
-    edgeGlint: 0.25,
-    beadsOnGlass: false,
-    reflectsBox: false,
-    // (Thin honey is still gold. Given water's clear, colourless thin look, the edges of
-    // sliding honey and the top of it at rest were pale cream flakes and a blotchy crust.)
-    thinLook: 0,
-  },
-} satisfies Record<string, LiquidLook>;
+/** The colour a deep body of water has of its own. */
+const WATER_BODY = [0.01, 0.16, 0.34];
 
 export interface WaterSource {
-  /** What the liquid looks like (water if left out). */
-  look?: LiquidLook;
   /** TSL storage buffer of particles with a `position` field, in cells. */
   particleBuffer: N;
   particleCount: number;
@@ -720,7 +650,6 @@ export class WaterRenderer {
 
   private buildComposite(depth: THREE.RenderTarget): THREE.NodeMaterial {
     const material = new THREE.NodeMaterial();
-    const look: LiquidLook = this.source.look ?? LIQUID_LOOKS.water;
     const sceneTexture = this.sceneTarget.texture;
     const thicknessTexture = this.thicknessTarget.texture;
     const surfaceTexture = this.surfaceTarget.texture;
@@ -789,14 +718,14 @@ export class WaterRenderer {
             max(texture(thicknessTexture, coord.add(vec2(0, wide.y))).r, texture(thicknessTexture, coord.sub(vec2(0, wide.y))).r),
           );
           const most = max(max(max(tL, tR), max(max(tU, tD), tC)), further);
-          thin.assign(float(1).sub(smoothstep(THIN_BELOW[0], THIN_BELOW[1], most)).mul(look.thinLook));
+          thin.assign(float(1).sub(smoothstep(THIN_BELOW[0], THIN_BELOW[1], most)));
           // Where thin water ends, and how far inside that line this pixel is, in LENS_REACHes:
           // the amount of water above the least that counts, over how fast it is falling away.
           const downhill = vec2(tL.sub(tR), tD.sub(tU)).mul(0.5);
           const steep = max(length(downhill), 0.02);
           const inside = tC.sub(THIN_ENDS_AT).div(steep);
           enough.assign(mix(1.0, clamp(inside.mul(THIN_EDGE_SHARP).add(0.5), 0, 1), thin));
-          bead.assign(float(1).sub(smoothstep(0.0, BEAD_WIDE, inside)).mul(thin).mul(look.beads));
+          bead.assign(float(1).sub(smoothstep(0.0, BEAD_WIDE, inside)).mul(thin));
           edgeOut.assign(downhill.div(steep));
         });
         const lensShare = float(1).sub(awayFromRim).mul(thin).toVar();
@@ -809,10 +738,10 @@ export class WaterRenderer {
         if (THIN_ON) {
           const still = select(length(normal.sub(this.up)).lessThan(length(normal.sub(vec3(0, 0, 1)))), this.up, vec3(0, 0, 1));
           const departure = normal.sub(still);
-          normal.assign(normalize(still.add(departure.mul(smoothstep(look.bendFrom[0], look.bendFrom[1], length(departure))))));
+          normal.assign(normalize(still.add(departure.mul(smoothstep(BEND_FROM[0], BEND_FROM[1], length(departure))))));
         }
         // Tilt the surface by the fine ripples: a slope rising to the right leans the normal left.
-        const tilt = this.ripples.slope(coord).mul(this.rippleVisibility.mul(look.rippleTilt));
+        const tilt = this.ripples.slope(coord).mul(this.rippleVisibility.mul(RIPPLE_TILT));
         normal.assign(normalize(normal.sub(vec3(tilt, 0))));
         const view = normalize(P.negate()).toVar();
         const facing = max(dot(normal, view), 0);
@@ -855,9 +784,9 @@ export class WaterRenderer {
         const seenClear = max(overSand, solidInWater.mul(SOLID_CLEAR_SHARE));
 
         // Water absorbs red fastest, then green: thin water is clear, deep water is blue.
-        const tinting = THIN_ON ? thickness.mul(smoothstep(look.tintFrom[0], look.tintFrom[1], thickness)) : thickness;
-        const transmittance = exp(vec3(...look.absorb).mul(mix(tinting, min(thickness.mul(SAND_UNDER_WATER_CLEAR), SAND_UNDER_WATER_DEEPEST), seenClear)).negate());
-        const waterBody = vec3(...look.body);
+        const tinting = THIN_ON ? thickness.mul(smoothstep(TINT_FROM[0], TINT_FROM[1], thickness)) : thickness;
+        const transmittance = exp(vec3(...ABSORB).mul(mix(tinting, min(thickness.mul(SAND_UNDER_WATER_CLEAR), SAND_UNDER_WATER_DEEPEST), seenClear)).negate());
+        const waterBody = vec3(...WATER_BODY);
         // Towards its edge a body of water curves away like a lens and passes less light.
         // (Gently: at 0.72 every hole in the water, round a finger or a carried stone, had a dark
         // ring, which testers saw as grey halos.)
@@ -882,12 +811,10 @@ export class WaterRenderer {
           refracted.assign(mix(refracted, vec3(...MURK_COLOUR), cloudy.mul(MURK_MOST)));
         }
 
-        // Reflection of a simple sky that stays level with the real world.
+        // Reflection of what lies around it, the inside of the box, kept level with the real world.
         const reflected = reflect(view.negate(), normal).toVar();
         const height = dot(reflected, this.up);
-        const sky = look.reflectsBox
-          ? mix(vec3(this.interior).mul(INTERIOR_MIRRORED[0]), vec3(this.interior).mul(INTERIOR_MIRRORED[1]), smoothstep(0.0, 1.0, height))
-          : mix(vec3(...look.sky[0]), vec3(...look.sky[1]), smoothstep(0.0, 1.0, height));
+        const sky = mix(vec3(this.interior).mul(INTERIOR_MIRRORED[0]), vec3(this.interior).mul(INTERIOR_MIRRORED[1]), smoothstep(0.0, 1.0, height));
         const environment = mix(vec3(0.10, 0.12, 0.14), sky, smoothstep(-0.25, 0.1, height));
         // The sun: a small, very bright core with a soft glow around it, so highlights have a
         // bright centre that falls off rather than a flat white patch with a hard rim.
@@ -895,10 +822,10 @@ export class WaterRenderer {
         // it is, every small bump caught the sun, and still water lying at an angle was covered
         // in white squiggles. So the glints see a much calmer surface: only real waves glint.
         // (The lens edge is smooth already, and is seen as it is.)
-        const calm = normalize(mix(vec3(0, 0, 1), normal, mix(look.glintRoughness, look.edgeRoughness, lensShare)));
+        const calm = normalize(mix(vec3(0, 0, 1), normal, mix(GLINT_ROUGHNESS, 1.0, lensShare)));
         const towardsSun = max(dot(reflect(view.negate(), calm), this.sunDirection), 0).toVar();
         const glint = pow(towardsSun, 1400).mul(14).add(pow(towardsSun, 160).mul(0.2)).mul(max(awayFromRim, lensShare))
-          .add(pow(towardsSun, LENS_GLINT[0]).mul(LENS_GLINT[1] * look.edgeGlint).mul(lensShare))
+          .add(pow(towardsSun, LENS_GLINT[0]).mul(LENS_GLINT[1]).mul(lensShare))
           .add(bead.mul(smoothstep(0.2, 0.9, dot(edgeOut, light))).mul(onSand).mul(BEAD_BRIGHT));
 
         const water = mix(refracted, environment, fresnel).add(glint).toVar();
@@ -910,7 +837,7 @@ export class WaterRenderer {
         // is shown, more and larger the more water there is, each a small lens: the wall seen
         // through it flipped, a dark rim on the side away from the light, a bright spot on the
         // side towards it.
-        if (THIN_ON && look.beadsOnGlass) {
+        if (THIN_ON) {
           If(thin.greaterThan(0.01), () => {
             const p = coord.mul(vec2(this.aspect, 1)).mul(BEADS_DOWN).toVar();
             // (Only the four pattern cells whose middles are nearest can reach this pixel: a bead

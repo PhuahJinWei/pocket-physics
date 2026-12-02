@@ -232,18 +232,6 @@ const REBOUND_FROM = [1.4, 1.8];
 const FAST_DRAG = 0.025;
 const SLOSH_DAMPING = 0.5;
 const SLOSH_WITHIN = [0.6, 0.9];
-/** A thick liquid's drag fades in between these amounts of liquid around a particle (in rest densities): none for a lone drop, all of it inside a body of liquid. */
-const DRAG_WITHIN = [0.12, 0.4];
-/** How far from a side wall (cells) a thick liquid still feels it. */
-const DRAG_WALL_REACH = 5;
-/** How far from a finger's surface (cells) a thick liquid is free of its drag, to be pushed aside. */
-const THICK_FINGER_REACH = 0.75;
-/** How close to a wall (cells) a thick liquid sticks to it: fully within the first, not at all beyond the second. */
-const STICK_WITHIN = [0.6, 1.3];
-/** A thick liquid counts as held up (and is dragged) once this much of it lies underneath, in rest densities. */
-const HELD_BY_BELOW = [0.1, 0.45];
-/** A thick liquid's cohesion fades out between these amounts of liquid around a particle: all of it at the surface, none deep inside. */
-const COHESION_WITHIN = [0.75, 1.05];
 
 export interface SolverOptions {
   /** Grid size in cells, including the wall cells. */
@@ -257,8 +245,6 @@ export interface SolverOptions {
    * RigidBodies snaps each body back into shape after every frame.
    */
   bodyParticles?: Float32Array;
-  /** True if the liquid is a thick one (honey): see drag, shearDrag and cohesion, which are then set from outside. */
-  thickLiquid?: boolean;
 }
 
 export class FluidSolver {
@@ -290,45 +276,12 @@ export class FluidSolver {
   readonly sleepSpeed = uniform(1.5);
   readonly wakeSpeed = uniform(3.5);
 
-  // ---- a thick liquid (honey): all three are 0 / 1 for water, which they leave untouched -----
-  /**
-   * Drag (per second) on liquid inside a body of it. A truly thick liquid cannot be had from
-   * the viscosity term above: that is worked out explicitly and blows up long before it is
-   * thick enough. But the box is a thin slab between the glass and the back wall, and thick
-   * liquid creeping through such a gap moves at a speed in proportion to the push on it, which
-   * is exactly what a drag does. Under gravity alone it creeps at gravity / drag cells a second.
-   * A drop on its own, in the air, is not held back: it falls freely, as a drop of honey does.
-   */
-  readonly drag = uniform(0);
-  /** Damping (per second) of a thick liquid touching a wall: see "Adhesion" in the kernel. */
-  readonly adhesion = uniform(0);
   /** Damping (per second) of squeezed liquid moving against gravity: see "Rebound" in the kernel. */
   readonly reboundDamping = uniform(REBOUND_DAMPING);
   /** Drag on fast liquid, per cell travelled: see "Fast water" in the kernel. */
   readonly fastDrag = uniform(FAST_DRAG);
   /** Damping (per second) of a body of liquid's sideways motion: see "Slosh" in the kernel. */
   readonly sloshDamping = uniform(SLOSH_DAMPING);
-  /**
-   * More drag (per second) for each unit of how fast the liquid's motion changes from place to
-   * place (per second). In a thick liquid a small feature moves far more slowly than a large
-   * one under the same push: a furrow a finger wide stays open for seconds, while the whole
-   * mass still slumps across the box. The plain drag cannot tell the two apart; but liquid
-   * closing in on a narrow furrow moves very differently from the liquid a cell or two away,
-   * and a mass slumping together does not, so this holds back the one and hardly the other.
-   */
-  readonly shearDrag = uniform(0);
-  /** The drag is this many times itself right against a side wall, and this many out in the middle of the box (see the damping). */
-  readonly dragAtWall = uniform(2);
-  readonly dragInMiddle = uniform(1);
-  /**
-   * How hard (cells per second squared) liquid at the surface, or loose, is pulled towards the
-   * liquid beside it. It keeps a thick liquid in one piece: without it the slow-moving mass
-   * sheds its surface as a cloud of separate blobs.
-   */
-  readonly cohesion = uniform(0);
-  /** 1 lets thin, fast liquid be drawn as spray (water); 0 never does (a thick liquid does not splash into drops). */
-  readonly sprays = uniform(1);
-
 
   /** Placeholder view: one small ball per particle (`?view=balls`). */
   readonly mesh: THREE.Mesh;
@@ -733,8 +686,6 @@ export class FluidSolver {
         const sandAbove = float(0).toVar('sandAbove');
         const sandBelow = float(0).toVar('sandBelow');
         const waterNear = float(0).toVar('waterNear');
-        // (Liquid only.) Points towards where there is more liquid: see cohesion.
-        const waterPull = vec3(0).toVar('waterPull');
         const waterBelow = float(0).toVar('waterBelow');
         const dampNear = float(0).toVar('dampNear');
         const dampAbove = float(0).toVar('dampAbove');
@@ -774,13 +725,6 @@ export class FluidSolver {
             if (!granular) {
               const waterHere = decode(atomicLoad(cellBuffer.element(cellPointer(cellX)).get('water'))).mul(weight).toConst('waterHere');
               waterNear.addAssign(waterHere);
-              waterPull.addAssign(cellDist.mul(waterHere));
-              if (options.thickLiquid) {
-                // (How much liquid lies underneath, for honey's drag.)
-                const below = max(height.negate(), 0).toConst('below');
-                waterBelow.addAssign(waterHere.mul(below));
-                reachBelow.addAssign(below.mul(weight));
-              }
             }
 
             if (granular) {
@@ -825,11 +769,6 @@ export class FluidSolver {
               .mul(mix(0.0, 2.0, columnShare))), sandInWater)
             : particle.get('gravityScale');
         velocity.addAssign(this.gravity.mul(this.dt).mul(heaviness));
-        if (!solid && !granular && options.thickLiquid) {
-          // Cohesion (thick liquid only): the surface and anything loose is drawn to the liquid beside it.
-          const atSurface = float(1).sub(smoothstep(this.restDensity.mul(COHESION_WITHIN[0]), this.restDensity.mul(COHESION_WITHIN[1]), waterNear));
-          velocity.addAssign(waterPull.div(max(waterPull.length(), 0.05)).mul(this.cohesion).mul(atSurface).mul(this.dt));
-        }
 
         // Settling. The solver itself loses almost no energy, so without this the water simmers
         // forever. Slow motion is damped hard (still water comes to rest); fast motion is barely
@@ -838,47 +777,6 @@ export class FluidSolver {
         // only the sum of the two is the water's real motion.
         const speed = velocity.length();
         const damping: N = mix(this.restDamping, granular ? this.sandFlowDamping : this.flowDamping, smoothstep(this.restSpeed, this.flowSpeed, speed)).toVar('damping');
-        if (!solid && !granular && options.thickLiquid) {
-          // A thick liquid is held back wherever it is part of a body of liquid (see drag).
-          // (More so against the side walls, which it clings to, than out in the middle. With
-          // the same drag everywhere, honey in a box turned over slid across it as one slab,
-          // like a block of butter. Now the middle sags and runs first, and the walls are left
-          // coated with what drains off them slowly.)
-          const toSide = min(min(position.x.sub(gridMin.x), gridMax.x.sub(position.x)), min(position.y.sub(gridMin.y), gridMax.y.sub(position.y)));
-          const clinging = mix(this.dragAtWall, this.dragInMiddle, smoothstep(0.0, DRAG_WALL_REACH, toSide));
-          const shear = pow(dot(B.element(int(0)), B.element(int(0))).add(dot(B.element(int(1)), B.element(int(1)))).add(dot(B.element(int(2)), B.element(int(2)))), 0.5).mul(4);
-          // (Not right at a fingertip. The drag holds liquid back against the box, and held it
-          // back against a moving finger too: the finger went through thick honey and left no
-          // furrow at all. What the finger pushes moves with it; the drag only slows how the
-          // furrow closes behind. Only right against the finger: free for the sand's full reach
-          // of four cells, the liquid closed in behind a moving finger as fast as water does,
-          // and a drag left a round hole following the finger and no furrow.)
-          const free: N = options.thickLiquid ? float(1).sub(fingerPress(position, THICK_FINGER_REACH)) : float(1);
-          // And only where the liquid is held up: by more of it underneath, or by the floor. The
-          // drag stands for its rub against the glass and the back wall as it creeps between
-          // them; a lump thrown into the air, or the underside of a mass hanging from the
-          // ceiling, rubs against nothing and falls freely. (Held back like the rest, thrown
-          // drops hung in the air, and a mass turned upside down came down as one slab instead
-          // of drooping and dripping.)
-          let heldUp: N = float(1);
-          if (options.thickLiquid) {
-            const down = up.negate();
-            const reachTo = (axis: 'x' | 'y' | 'z'): N => {
-              const gap = select(down[axis].greaterThan(0), gridMax[axis].sub(position[axis]), position[axis].sub(gridMin[axis]));
-              return select(abs(down[axis]).greaterThan(0.3), gap.div(abs(down[axis])), 1000.0);
-            };
-            const onFloor = float(1).sub(smoothstep(1.0, 2.0, min(reachTo('x'), min(reachTo('y'), reachTo('z')))));
-            const under = waterBelow.div(max(reachBelow, 0.0001)).div(this.restDensity);
-            heldUp = max(smoothstep(HELD_BY_BELOW[0], HELD_BY_BELOW[1], under), onFloor);
-          }
-          // Adhesion: honey touching any wall, the glass included, sticks to it, held up or not.
-          // Without it honey drained off the walls and the glass and left them perfectly clean;
-          // real honey leaves a film that creeps down slowly.
-          const toWall = min(min(min(position.x.sub(gridMin.x), gridMax.x.sub(position.x)), min(position.y.sub(gridMin.y), gridMax.y.sub(position.y))),
-            min(position.z.sub(gridMin.z), gridMax.z.sub(position.z)));
-          damping.addAssign(this.adhesion.mul(float(1).sub(smoothstep(STICK_WITHIN[0], STICK_WITHIN[1], toWall))).mul(free));
-          damping.addAssign(this.drag.mul(clinging).add(this.shearDrag.mul(shear)).mul(free).mul(heldUp).mul(smoothstep(this.restDensity.mul(DRAG_WITHIN[0]), this.restDensity.mul(DRAG_WITHIN[1]), waterNear)));
-        }
         const keep = exp(damping.mul(this.dt).negate()).toConst('keep');
         velocity.mulAssign(keep);
         if (!solid && !granular) {
@@ -1157,7 +1055,7 @@ export class FluidSolver {
           // the thin edge of water lying on the back wall was a band of white specks. Left in
           // the surface, it is drawn with the rest of the thin water, as beads on the glass.)
           const moving = smoothstep(DROP_MOVING[0], DROP_MOVING[1], velocity.length());
-          particle.get('firm').assign(max(alone.mul(moving), thin.mul(fast)).mul(this.sprays));
+          particle.get('firm').assign(max(alone.mul(moving), thin.mul(fast)));
         }
 
         particle.get('C').assign(B.mul(4).mul(keep).mul(held));
